@@ -544,6 +544,14 @@ class GradientCheckpointingConfig:
             )
         },
     )
+    skip_gdn_recompute: bool = field(
+        default=False,
+        metadata={"help": "Replay fla_npu GDN core results from CPU during non-reentrant checkpointing."},
+    )
+    gdn_recompute_layers: int = field(
+        default=-1,
+        metadata={"help": "Number of checkpointed GDN layers to replay from the front; -1 selects all."},
+    )
     save_ops: List[str] = field(
         default_factory=list,
         metadata={
@@ -563,6 +571,7 @@ class GradientCheckpointingConfig:
         for name, minimum, expected in (
             ("recompute_layers", -1, "a non-negative integer or -1"),
             ("selective_recompute_layers", 0, "a non-negative integer"),
+            ("gdn_recompute_layers", -1, "a non-negative integer or -1"),
         ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < minimum:

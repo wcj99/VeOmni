@@ -405,6 +405,9 @@ class VeOmniModelRuntime:
             recompute_layers=gc_cfg.recompute_layers,
             selective_recompute_layers=gc_cfg.selective_recompute_layers,
             save_ops=gc_cfg.save_ops,
+            skip_gdn_recompute=gc_cfg.skip_gdn_recompute,
+            gdn_recompute_layers=gc_cfg.gdn_recompute_layers,
+            checkpoint_debug=gc_cfg.debug,
             recompute_context=self._recompute_context(),
             offload_active=self.args.accelerator.offload_config.enable_activation
             or self.args.accelerator.offload_config.enable_async_activation,

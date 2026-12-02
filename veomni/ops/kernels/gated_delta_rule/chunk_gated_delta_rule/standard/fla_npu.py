@@ -31,6 +31,7 @@ from functools import lru_cache
 import torch
 from torch import Tensor
 
+from ......utils.gdn_recompute import replay_gdn
 from .....registry import SavedState
 from ...optional import optional_tensor, unused_like
 
@@ -284,6 +285,7 @@ def _validate_gdn_contract(q: Tensor, k: Tensor, v: Tensor, chunk_size: int, ini
         raise ValueError("fla_npu GDN requires a bfloat16 or float32 initial_state.")
 
 
+@replay_gdn
 def _chunk_fwd(
     q: Tensor,
     k: Tensor,

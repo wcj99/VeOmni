@@ -1,0 +1,81 @@
+model:
+  config_path: /mnt/weight/Qwen3.8-Flash-Next/config.json
+  tokenizer_path: /mnt/weight/Qwen3.8-Flash-Next/
+  ops_implementation:
+    attn_implementation: flash_attention_2
+    rms_norm_implementation: torch_npu
+    rotary_pos_emb_implementation: torch_npu
+    cross_entropy_loss_implementation: chunk_loss
+    # swiglu_mlp_implementation: eager
+    moe_implementation: fused_npu
+    rms_norm_gated_implementation: triton
+    causal_conv1d_implementation: triton
+    chunk_gated_delta_rule_implementation: fla_npu
+    qsa_attention_implementation: torch_npu
+    qhc_implementation: triton
+    load_balancing_loss_implementation: eager
+  accelerator:
+    ulysses_size: 1
+    cp_size: 1
+    ep_size: 2
+    extra_parallel_names: [ple]
+    extra_parallel_sizes: [8]
+    extra_parallel_placement_innermost: [false]
+    fsdp_config:
+      fsdp_mode: fsdp2
+    gradient_checkpointing:
+      enable: true
+      enable_reentrant: false
+      skip_gdn_recompute: true
+      gdn_recompute_layers: 4
+      selective_recompute_layers: 0
+    offload_config:
+      enable_async_activation: true
+      activation_offload_modules: [model.language_model.layers.*]
+    init_device: meta
+  optimizer:
+    lr: 1.0e-5
+    lr_decay_style: cosine
+  broadcast_model_weights_from_rank0: false
+  extra_parallel_stream_load: true
+  chat_template: qwen3vl
+
+data:
+  # Synthetic 4K LLM / 1K ViT benchmark (one image per sample):
+  # set use_dummy_text: true, num_dummy_images: 1, dummy_vit_seqlen: 1024,
+  # max_seq_len: 4096 and train.dyn_bsz: false.
+  train_path: /mnt/share/w00878026/Qwen3.8-performance/sharegpt4v_instruct_gpt4-vision_cap100k_coco.json
+  data_type: conversation
+  source_name: sharegpt4v_captioner_sft
+  max_seq_len: 4096
+  train_size: 10000000
+  mm_configs:
+    image_max_pixels: 602112 # 28 * 28 * 768
+    video_max_pixels: 602112 # 28 * 28 * 768
+    video_total_pixels: 2889523 # max_seq_len * 28^2 * 0.9, dynamic per-frame budget
+    max_frames: 16
+    fps: 2.0
+    use_audio_in_video: false
+
+train:
+  # freeze_ple_embeddings: true
+  # frozen_ple_dtype: bfloat16
+  wandb:
+    enable: false
+    project: VeOmni
+    name: qwen4-exp-sft-internal
+  num_train_epochs: 20
+  micro_batch_size: 8
+  global_batch_size: null
+  max_steps: 40
+  # profile:
+  #   enable: true
+  #   start_step: 10
+  #   end_step: 11
+  #   record_shapes: true
+  #   with_stack: false
+  checkpoint:
+    output_dir: /mnt/share/w00878026/Qwen3.8-perform/outputs/gdn-replay
+    manager: dcp
+    save_hf_weights: false
+    save_epochs: 0

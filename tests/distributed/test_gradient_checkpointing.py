@@ -2027,3 +2027,71 @@ def test_upstream_pybind_kernel_without_a_dispatcher_name_gets_no_sac_benefit():
     _, full_replayed = _replays_under(FULL_POLICY, _FlashAttn2Model(), _FA2_CALLS)
 
     assert sac_replayed == full_replayed == 3
+
+
+@pytest.mark.parametrize("limit, expected", [(1, [0]), (2, [0, 2]), (-1, [0, 2, 4])])
+def test_gdn_replay_selects_gdn_layers_with_activation_offload(limit, expected):
+    model = _ToyModel()
+    for index, layer in enumerate(model.layers):
+        layer._gradient_checkpointing_func = torch.utils.checkpoint.checkpoint
+        if index % 2 == 0:
+            layer.veomni_chunk_gated_delta_rule = types.SimpleNamespace(impl="fla_npu")
+    policy = recompute_utils.build_policy(
+        enabled=True,
+        enable_reentrant=False,
+        early_stop=True,
+        offload_active=True,
+        skip_gdn_recompute=True,
+        gdn_recompute_layers=limit,
+    )
+    report = recompute_utils.apply_recompute_policy(model, policy)
+    assert report.covered
+    selected = [
+        index
+        for index, layer in enumerate(model.layers)
+        if "context_fn" in recompute_utils._block_bindings[layer].plan.checkpoint_kwargs
+    ]
+    assert selected == expected
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"enabled": False},
+        {"enable_reentrant": True},
+        {"recompute_layers": 0},
+        {"selective_recompute_layers": 1},
+        {"compile_enabled": True},
+        {"checkpoint_debug": True},
+        {"gdn_recompute_layers": 0},
+    ],
+)
+def test_gdn_replay_rejects_incompatible_checkpoint_settings(override):
+    kwargs = dict(enabled=True, enable_reentrant=False, early_stop=True, skip_gdn_recompute=True)
+    kwargs.update(override)
+    with pytest.raises(ValueError, match="skip_gdn_recompute"):
+        recompute_utils.build_policy(**kwargs)
+
+
+def test_gdn_replay_rejects_unsupported_backend():
+    model = _ToyModel()
+    model.layers[0].veomni_chunk_gated_delta_rule = types.SimpleNamespace(impl="triton")
+    policy = recompute_utils.build_policy(
+        enabled=True,
+        enable_reentrant=False,
+        early_stop=True,
+        skip_gdn_recompute=True,
+    )
+    with pytest.raises(ValueError, match="fla_npu"):
+        recompute_utils.apply_recompute_policy(model, policy)
+
+
+def test_gdn_replay_requires_a_discoverable_checkpoint_stack():
+    policy = recompute_utils.build_policy(
+        enabled=True,
+        enable_reentrant=False,
+        early_stop=True,
+        skip_gdn_recompute=True,
+    )
+    with pytest.raises(ValueError, match="checkpoint block stack"):
+        recompute_utils.apply_recompute_policy(nn.Linear(2, 2), policy)

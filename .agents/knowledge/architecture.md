@@ -102,6 +102,12 @@ veomni/
 └── utils/              Shared utilities (logging, device, constants, helpers)
 ```
 
+GDN CPU replay lives in `veomni/utils/gdn_recompute.py`. The recompute policy
+binds a per-checkpoint context to selected `fla_npu` GDN blocks; the raw core
+forward is decorated at its kernel boundary. It shares the existing pinned
+buffer pool implementation, while layer-input offload retains its outer
+checkpoint boundary. See `docs/key_features/activation_offload.md`.
+
 ### FlexAttention package
 
 Flex is a package under `veomni/ops/kernels/attention/standard/flex/`: `__init__.py` owns dispatch/Ulysses, `_inputs.py` owns input handling, `_fa4.py` owns compiled execution, and `_fa4_sm90_compat.py` owns the pinned bounds shim. The mask builder remains in `attention/mask/flex.py`.

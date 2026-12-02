@@ -232,8 +232,8 @@ config sets `enable_async_activation=True`.
 
 ```python
 from veomni.distributed.async_offload import apply_async_activation_offload
-apply_async_activation_offload(model, activation_offload_modules=[])
 
+apply_async_activation_offload(model, activation_offload_modules=[])
 ```
 
 Args:
@@ -359,3 +359,64 @@ activations to be available on GPU.
   sequence twice per training step (image forward + video forward / FSDP dummy_forward).
   `GetCnt` handles this by incrementing existing counts instead of resetting, ensuring
   unique keys across passes.
+
+
+## CPU-offloaded GDN replay
+
+For the `fla_npu` GDN backend, checkpoint replay can reuse the raw core's
+output, cumulative gates and triangular intermediate from CPU. QKV projections,
+convolution, Q/K normalization, output gating and the normal backward still run.
+This preserves the original tensor precision and grouped Q/K heads.
+
+```yaml
+model:
+  ops_implementation:
+    chunk_gated_delta_rule_implementation: fla_npu
+  accelerator:
+    gradient_checkpointing:
+      enable: true
+      enable_reentrant: false
+      skip_gdn_recompute: true
+      gdn_recompute_layers: 4
+      selective_recompute_layers: 0
+    offload_config:
+      enable_async_activation: true
+      activation_offload_modules: [model.language_model.layers.*]
+```
+
+`gdn_recompute_layers` counts checkpointed GDN blocks from the front of the
+selected stack; full-attention blocks do not consume the count. `-1` selects all
+eligible GDN blocks. Start with four and increase after measuring step time,
+peak NPU memory and available host RAM. Set `skip_gdn_recompute: false` to
+restore normal recomputation. It defaults to false.
+
+Replay requires non-reentrant checkpointing and currently cannot be combined
+with SAC (`selective_recompute_layers > 0`), checkpoint debug or `torch.compile`.
+The `fla_npu` package must provide the existing stable AscendC forward/backward
+API. Other GDN implementations fail explicitly when this feature is requested.
+Layer-input activation offload can remain enabled; the replay cache has its own
+explicit CPU transfer path and does not depend on ordinary saved-tensor hooks.
+
+Each checkpoint invocation owns its cache, including separate microbatches and
+retained autograd graphs. D2H copies overlap the remainder of that block's
+forward; the block exit waits for outstanding copies before releasing source
+references. H2D prefetch starts at that block's recompute entry, overlapping
+QKV/convolution work. Only the first core call of the current block is prefetched.
+The original GDN output storage is never resized or rebound.
+
+At local MBS 8, length 4096, 48 value heads and head dimension 128, the output
+alone occupies 384 MiB per layer. Including gates and a chunk-64 intermediate,
+CPU cache size is approximately 582--774 MiB per layer, depending on the
+backend's intermediate dtype. Four layers require about 2.3--3.0 GiB per rank;
+36 require about 20.5--27.2 GiB. Multiply by local ranks and simultaneously live
+microbatches. The shared idle pinned-buffer pool is bounded to 1 GiB; live
+checkpoint caches are additional. EP does not shard these GDN activations.
+
+An EP2/MBS8/4K starting configuration is
+[`qwen4exp-gdn-replay.yaml`](../../configs/text/qwen4exp-gdn-replay.yaml).
+For the same synthetic routing used in performance experiments, export
+`VEOMNI_MOE_FORCE_BALANCE=1` in both baseline and replay runs. The startup log
+prints `GDN core CPU replay enabled on block indices [...]` with the selected
+blocks. Compare warmed-up step times and tokens/s, as well as NPU/host memory.
+A lower recomputation count alone does not guarantee higher throughput when
+host-device transfers are on the critical path.
