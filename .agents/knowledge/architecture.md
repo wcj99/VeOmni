@@ -102,10 +102,10 @@ veomni/
 └── utils/              Shared utilities (logging, device, constants, helpers)
 ```
 
-GDN CPU replay lives in `veomni/utils/gdn_recompute.py`. The recompute policy
-binds a per-checkpoint context to selected `fla_npu` GDN blocks; the raw core
-forward is decorated at its kernel boundary. It shares the existing pinned
-buffer pool implementation, while layer-input offload retains its outer
+CPU checkpoint replay lives in `veomni/utils/core_replay.py`. The recompute
+policy selects `fla_npu` GDN blocks and `torch_npu` QSA blocks independently.
+Each checkpoint invocation has its own recording. Both features share transfer
+streams and a pinned buffer pool. Layer-input offload retains its outer
 checkpoint boundary. See `docs/key_features/activation_offload.md`.
 
 ### FlexAttention package

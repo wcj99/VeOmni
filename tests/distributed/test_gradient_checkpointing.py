@@ -2095,3 +2095,31 @@ def test_gdn_replay_requires_a_discoverable_checkpoint_stack():
     )
     with pytest.raises(ValueError, match="checkpoint block stack"):
         recompute_utils.apply_recompute_policy(nn.Linear(2, 2), policy)
+
+
+@pytest.mark.parametrize("enable_gdn, expected", [(False, [1, 3]), (True, [0, 1, 2, 3])])
+def test_qsa_replay_layer_budget_is_independent_of_gdn(enable_gdn, expected):
+    model = _ToyModel()
+    for i, layer in enumerate(model.layers):
+        layer._gradient_checkpointing_func = torch.utils.checkpoint.checkpoint
+        if i % 2:
+            layer.veomni_qsa_attn = types.SimpleNamespace(impl="torch_npu")
+            layer.attention_dropout = 0
+        else:
+            layer.veomni_chunk_gated_delta_rule = types.SimpleNamespace(impl="fla_npu")
+    policy = recompute_utils.build_policy(
+        enabled=True,
+        enable_reentrant=False,
+        early_stop=True,
+        skip_flash_attn_recompute=True,
+        skip_flash_attn_recompute_layers=2,
+        skip_gdn_recompute=enable_gdn,
+        gdn_recompute_layers=2,
+    )
+    recompute_utils.apply_recompute_policy(model, policy)
+    selected = [
+        i
+        for i, layer in enumerate(model.layers)
+        if "context_fn" in recompute_utils._block_bindings[layer].plan.checkpoint_kwargs
+    ]
+    assert selected == expected

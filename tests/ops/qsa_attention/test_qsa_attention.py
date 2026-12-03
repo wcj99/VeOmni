@@ -650,3 +650,48 @@ def test_torch_npu_native_int8_mask_and_fused_gqa_backward():
     assert torch.count_nonzero(actual[:, :, 0]).item() == 0
     assert torch.count_nonzero(actual[:, :, 128:]).item() == 0
     assert torch.count_nonzero(actual_grads[0][:, :, 128:]).item() == 0
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+def test_qsa_checkpoint_replay_skips_native_forward_and_preserves_gradients(monkeypatch):
+    from functools import partial
+    from unittest.mock import Mock
+
+    from torch.utils.checkpoint import checkpoint
+
+    from veomni.ops.kernels.qsa_attention.standard import torch_npu as qsa
+    from veomni.utils.core_replay import CoreReplay
+
+    _require_npu()
+    torch.manual_seed(71)
+    # Three query chunks, two separate KV ranges and a wholly masked final chunk.
+    indices = torch.randint(128, (1, 192, 16))
+    indices[:, 64:128] += 128
+    indices[:, :1] = -1
+    indices[:, 128:] = -1
+    indices = indices.to("npu", dtype=torch.int32)
+    shapes = [(1, 4, 192, 64), (1, 2, 256, 64), (1, 2, 256, 64)]
+    inputs = [torch.randn(shape, dtype=torch.bfloat16).to("npu").requires_grad_() for shape in shapes]
+    grad = torch.randn_like(inputs[0])
+    forward = Mock(wraps=qsa._forward)
+    backward = Mock(wraps=qsa._backward)
+    monkeypatch.setattr(qsa, "_forward", forward)
+    monkeypatch.setattr(qsa, "_backward", backward)
+
+    def layer(q, k, v):
+        return qsa._CompactFusedAttention.apply(q, k, v, indices, 64**-0.5, 64)
+
+    def run(**kwargs):
+        forward.reset_mock()
+        backward.reset_mock()
+        output = checkpoint(layer, *inputs, use_reentrant=False, **kwargs)
+        grads = torch.autograd.grad(output, inputs, grad)
+        return output.detach(), grads, (forward.call_count, backward.call_count)
+
+    expected, expected_grads, baseline_calls = run()
+    actual, actual_grads, replay_calls = run(context_fn=partial(CoreReplay().contexts, kinds=("qsa",)))
+    assert baseline_calls == (6, 3)
+    assert replay_calls == (3, 3)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    for a, b in zip(actual_grads, expected_grads, strict=True):
+        torch.testing.assert_close(a, b, atol=0.002, rtol=0.002)

@@ -367,13 +367,20 @@ class RecomputePolicy:
     use_reentrant: bool = False
     skip_gdn_recompute: bool = False
     gdn_recompute_layers: int = -1
+    skip_flash_attn_recompute: bool = False
+    skip_flash_attn_recompute_layers: int = 1
 
     @property
     def active(self) -> bool:
         """Whether the policy asks for anything the default does not already do."""
         if not self.enabled:
             return False
-        return self.recompute_layers != -1 or self.selective_recompute_layers > 0 or self.skip_gdn_recompute
+        return (
+            self.recompute_layers != -1
+            or self.selective_recompute_layers > 0
+            or self.skip_gdn_recompute
+            or self.skip_flash_attn_recompute
+        )
 
 
 def build_policy(
@@ -389,6 +396,8 @@ def build_policy(
     compile_enabled: bool = False,
     skip_gdn_recompute: bool = False,
     gdn_recompute_layers: int = -1,
+    skip_flash_attn_recompute: bool = False,
+    skip_flash_attn_recompute_layers: int = 1,
     checkpoint_debug: bool = False,
 ) -> RecomputePolicy:
     """Build the run's :class:`RecomputePolicy` from ``model.accelerator.gradient_checkpointing``.
@@ -413,15 +422,18 @@ def build_policy(
     This entry point is also called directly, so it clamps an out-of-range count
     with a warning; the config dataclass rejects the same values earlier.
     """
-    if skip_gdn_recompute:
+    for requested, flag, count in (
+        (skip_gdn_recompute, "skip_gdn_recompute", gdn_recompute_layers),
+        (skip_flash_attn_recompute, "skip_flash_attn_recompute", skip_flash_attn_recompute_layers),
+    ):
+        if not requested:
+            continue
         if not enabled or enable_reentrant or recompute_layers == 0:
-            raise ValueError("skip_gdn_recompute requires enabled, non-reentrant gradient checkpointing.")
+            raise ValueError(f"{flag} requires enabled, non-reentrant gradient checkpointing.")
         if selective_recompute_layers > 0 or compile_enabled or checkpoint_debug:
-            raise ValueError("skip_gdn_recompute cannot be combined with SAC, torch.compile or checkpoint debug.")
-        if gdn_recompute_layers < -1:
-            raise ValueError("gdn_recompute_layers must be a non-negative integer or -1.")
-        if gdn_recompute_layers == 0:
-            raise ValueError("skip_gdn_recompute requires gdn_recompute_layers > 0 or -1.")
+            raise ValueError(f"{flag} cannot be combined with SAC, torch.compile or checkpoint debug.")
+        if count == 0 or count < -1:
+            raise ValueError(f"{flag} requires a replay layer count > 0 or -1.")
     # Checkpointing off: no block is checkpointed at all, so the counts and
     # ``save_ops`` describe nothing. Name the values that go unused, then hand
     # back a policy whose plan is "no block recomputes" whatever a caller reads.
@@ -508,6 +520,8 @@ def build_policy(
         use_reentrant=enable_reentrant,
         skip_gdn_recompute=skip_gdn_recompute,
         gdn_recompute_layers=gdn_recompute_layers,
+        skip_flash_attn_recompute=skip_flash_attn_recompute,
+        skip_flash_attn_recompute_layers=skip_flash_attn_recompute_layers,
     )
 
 
@@ -893,42 +907,51 @@ def apply_recompute_policy(
     # read as a set of names inside ``discover_block_stack``.
     stack, excluded = discover_block_stack(model, basic_modules)
     if stack is None:
-        if policy.skip_gdn_recompute:
-            raise ValueError("skip_gdn_recompute could not find the model's checkpoint block stack.")
+        if policy.skip_gdn_recompute or policy.skip_flash_attn_recompute:
+            raise ValueError("Attention replay could not find the model's checkpoint block stack.")
         logger.warning_once(
             f"no block stack found in {type(model).__name__}; the layer counts and SAC are not applied"
         )
         return RecomputeReport(policy=policy)
 
-    replay = None
-    replay_layers = []
+    # Both features share a transfer pool but select and count their layers independently.
+    targets = {}
     if policy.skip_gdn_recompute:
-        from .gdn_recompute import GdnReplay
+        targets["gdn"] = ("veomni_chunk_gated_delta_rule", "fla_npu", policy.gdn_recompute_layers)
+    if policy.skip_flash_attn_recompute:
+        targets["qsa"] = ("veomni_qsa_attn", "torch_npu", policy.skip_flash_attn_recompute_layers)
+    if targets:
+        from .core_replay import CoreReplay
 
-        replay = GdnReplay()
+        replay = CoreReplay()
+    selected = {kind: [] for kind in targets}
     for index, block in enumerate(stack.modules):
         plan = plan_block(policy, index, stack.total)
-        gdn_ops = [
-            module.veomni_chunk_gated_delta_rule
-            for module in block.modules()
-            if hasattr(module, "veomni_chunk_gated_delta_rule")
-        ]
-        if replay is not None and plan.decision is not Decision.DIRECT and gdn_ops:
-            if any(op.impl != "fla_npu" for op in gdn_ops):
-                raise ValueError("skip_gdn_recompute currently requires the fla_npu GDN implementation.")
-            if policy.gdn_recompute_layers < 0 or len(replay_layers) < policy.gdn_recompute_layers:
-                checkpoint_kwargs = dict(plan.checkpoint_kwargs)
-                checkpoint_kwargs["context_fn"] = functools.partial(
-                    replay.contexts, checkpoint_kwargs.get("context_fn")
-                )
-                plan = BlockPlan(plan.decision, checkpoint_kwargs)
-                replay_layers.append(index)
+        kinds = []
+        for kind, (attribute, backend, limit) in targets.items():
+            if plan.decision is Decision.DIRECT or len(selected[kind]) == limit:
+                continue
+            owners = [module for module in block.modules() if hasattr(module, attribute)]
+            if not owners:
+                continue
+            if any(getattr(owner, attribute).impl != backend for owner in owners):
+                raise ValueError(f"{kind.upper()} checkpoint replay requires the {backend} implementation.")
+            if kind == "qsa" and any(owner.attention_dropout != 0 for owner in owners):
+                raise ValueError("QSA checkpoint replay requires attention_dropout=0.")
+            kinds.append(kind)
+            selected[kind].append(index)
+        if kinds:
+            checkpoint_kwargs = dict(plan.checkpoint_kwargs)
+            checkpoint_kwargs["context_fn"] = functools.partial(
+                replay.contexts, checkpoint_kwargs.get("context_fn"), kinds=tuple(kinds)
+            )
+            plan = BlockPlan(plan.decision, checkpoint_kwargs)
         _block_bindings[block] = BlockBinding(plan)
-    if replay is not None:
-        if not replay_layers:
-            raise ValueError("skip_gdn_recompute found no checkpointed GDN layers in the selected block stack.")
+    for kind, layers in selected.items():
+        if not layers:
+            raise ValueError(f"No checkpointed {kind.upper()} layers found in the selected block stack.")
         logger.info_rank0(
-            f"GDN core CPU replay enabled on block indices {replay_layers}; original precision, one-layer prefetch"
+            f"{kind.upper()} core CPU replay enabled on block indices {layers}; original precision, one-layer prefetch"
         )
 
     patched_blocks = 0

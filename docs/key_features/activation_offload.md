@@ -420,3 +420,30 @@ prints `GDN core CPU replay enabled on block indices [...]` with the selected
 blocks. Compare warmed-up step times and tokens/s, as well as NPU/host memory.
 A lower recomputation count alone does not guarantee higher throughput when
 host-device transfers are on the critical path.
+
+## CPU-offloaded FlashAttention replay for Qwen4-Exp text QSA
+
+Set `model.accelerator.gradient_checkpointing.skip_flash_attn_recompute: true`
+and `model.ops_implementation.qsa_attention_implementation: torch_npu`.
+Under the same checkpoint configuration, `skip_flash_attn_recompute_layers` defaults
+to 1: only the first eligible QSA block skips the FlashAttention forward during
+checkpoint replay. Set -1 to skip it in every eligible QSA block. The startup message lists the selected block indices. Both replay features
+default off. Their switches and layer budgets are independent; either one or
+both can be enabled. Use non-reentrant checkpointing, QSA attention dropout 0,
+and leave SAC, checkpoint debug and torch.compile off. Layer-input offload and
+MoE force balance are separate options.
+
+The first forward asynchronously copies the assembled BF16 attention output
+and per-query-chunk softmax max/sum to pinned CPU buffers in their original
+dtype. Replay prefetches them at block entry, regenerates the index selection,
+Q/K/V and KV ranges, and reuses the cached results inside the original QSA
+autograd function. Backward still reconstructs the masks and runs the native FA
+gradient kernel. The CPU cache excludes Q/K/V, indices and dense masks. The
+prefetch and the original forward's D2H source can temporarily occupy NPU memory.
+
+With 32,768 local tokens, 24 query heads and head dimension 256, the output is
+384 MiB per layer per outstanding microbatch, plus the statistics. Host memory
+and link traffic add to any GDN or layer-input offload in use. Start with one
+layer and compare peak allocated/reserved memory and steady-state tokens/s at
+fixed batch composition. See the switches in
+[`qwen4exp-gdn-replay.yaml`](../../configs/text/qwen4exp-gdn-replay.yaml).

@@ -28,6 +28,9 @@ model:
       enable_reentrant: false
       skip_gdn_recompute: true
       gdn_recompute_layers: 4
+      # Independent CPU replay of the torch_npu text QSA core.
+      skip_flash_attn_recompute: false
+      skip_flash_attn_recompute_layers: 1
       selective_recompute_layers: 0
     offload_config:
       enable_async_activation: true

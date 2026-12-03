@@ -23,6 +23,7 @@ from torch import Tensor
 from torch.autograd.function import once_differentiable
 
 from .....utils import logging
+from .....utils.core_replay import replay_core
 from . import eager
 
 
@@ -149,6 +150,26 @@ def _backward(
     )[:3]
 
 
+@replay_core("qsa")
+def _qsa_forward_results(query, key, value, indices, scale, chunk_size, ranges, use_triton):
+    """Return the assembled, zero-masked output and each chunk's backward statistics."""
+    output = torch.empty_like(query, memory_format=torch.contiguous_format)
+    statistics = []
+    for block, start in enumerate(range(0, query.shape[2], chunk_size)):
+        section = slice(start, start + chunk_size)
+        q = query[:, :, section].contiguous()
+        lo, hi = ranges[block]
+        blocked = _chunk_mask(indices[:, section], lo, hi, use_triton)
+        result, maximum, denominator, *_ = _forward(
+            q, key[:, :, lo:hi].contiguous(), value[:, :, lo:hi].contiguous(), blocked, scale
+        )
+        valid_rows = (indices[:, section] >= 0).any(-1)[:, None, :, None]
+        result.masked_fill_(~valid_rows, 0)
+        output[:, :, section].copy_(result)
+        statistics.extend((maximum, denominator))
+    return output, *statistics
+
+
 class _CompactFusedAttention(torch.autograd.Function):
     """Chunked Ascend fused attention over per-block KV intervals and int8 scatter masks."""
 
@@ -156,8 +177,6 @@ class _CompactFusedAttention(torch.autograd.Function):
     def forward(ctx, query: Tensor, key: Tensor, value: Tensor, indices: Tensor, scale: float, chunk_size: int):
         """Run chunked BNSD fused attention over pruned KV intervals and save softmax statistics."""
         key, value = key.contiguous(), value.contiguous()
-        output = torch.empty_like(query, memory_format=torch.contiguous_format)
-        statistics = []
         use_triton = os.environ.get("VEOMNI_QSA_TRITON_MASK", "0") == "1"
         if use_triton:
             try:
@@ -167,18 +186,7 @@ class _CompactFusedAttention(torch.autograd.Function):
             if not hasattr(libtriton, "ascend"):
                 raise RuntimeError("VEOMNI_QSA_TRITON_MASK=1 requires the Triton Ascend backend")
         ranges = _kv_ranges(indices, key.shape[2], chunk_size)
-        for block, start in enumerate(range(0, query.shape[2], chunk_size)):
-            section = slice(start, start + chunk_size)
-            q = query[:, :, section].contiguous()
-            lo, hi = ranges[block]
-            blocked = _chunk_mask(indices[:, section], lo, hi, use_triton)
-            result, maximum, denominator, *_ = _forward(
-                q, key[:, :, lo:hi].contiguous(), value[:, :, lo:hi].contiguous(), blocked, scale
-            )
-            valid_rows = (indices[:, section] >= 0).any(-1)[:, None, :, None]
-            result.masked_fill_(~valid_rows, 0)
-            output[:, :, section].copy_(result)
-            statistics.extend((maximum, denominator))
+        output, *statistics = _qsa_forward_results(query, key, value, indices, scale, chunk_size, ranges, use_triton)
         ctx.save_for_backward(query, key, value, indices, output, *statistics)
         ctx.ranges = ranges
         ctx.use_triton_mask = use_triton

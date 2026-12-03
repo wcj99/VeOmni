@@ -406,6 +406,8 @@ class VeOmniModelRuntime:
             selective_recompute_layers=gc_cfg.selective_recompute_layers,
             save_ops=gc_cfg.save_ops,
             skip_gdn_recompute=gc_cfg.skip_gdn_recompute,
+            skip_flash_attn_recompute=gc_cfg.skip_flash_attn_recompute,
+            skip_flash_attn_recompute_layers=gc_cfg.skip_flash_attn_recompute_layers,
             gdn_recompute_layers=gc_cfg.gdn_recompute_layers,
             checkpoint_debug=gc_cfg.debug,
             recompute_context=self._recompute_context(),

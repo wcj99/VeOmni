@@ -548,6 +548,18 @@ class GradientCheckpointingConfig:
         default=False,
         metadata={"help": "Replay fla_npu GDN core results from CPU during non-reentrant checkpointing."},
     )
+    skip_flash_attn_recompute: bool = field(
+        default=False,
+        metadata={
+            "help": "Replay the torch_npu text QSA FlashAttention core from CPU during checkpoint recomputation."
+        },
+    )
+    skip_flash_attn_recompute_layers: int = field(
+        default=1,
+        metadata={
+            "help": "Number of checkpointed QSA layers that skip the FlashAttention forward during recomputation, counted from the front; -1 selects all."
+        },
+    )
     gdn_recompute_layers: int = field(
         default=-1,
         metadata={"help": "Number of checkpointed GDN layers to replay from the front; -1 selects all."},
@@ -571,6 +583,7 @@ class GradientCheckpointingConfig:
         for name, minimum, expected in (
             ("recompute_layers", -1, "a non-negative integer or -1"),
             ("selective_recompute_layers", 0, "a non-negative integer"),
+            ("skip_flash_attn_recompute_layers", -1, "a non-negative integer or -1"),
             ("gdn_recompute_layers", -1, "a non-negative integer or -1"),
         ):
             value = getattr(self, name)
