@@ -23,6 +23,7 @@ from . import attention as _attention  # noqa: F401
 from . import dsa as _dsa  # noqa: F401
 from . import gated_delta_rule as _gated_delta_rule  # noqa: F401
 from . import gated_mlp as _gated_mlp  # noqa: F401
+from . import hc_inject as _hc_inject  # noqa: F401
 from . import kda as _kda  # noqa: F401
 from . import kv_round as _kv_round  # noqa: F401
 from . import layer_norm as _layer_norm  # noqa: F401

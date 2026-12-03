@@ -40,15 +40,22 @@ def eager(x, norm_weight, down_weight, up_weight, injection_weight=None, *, grou
     return mixed, 2 * torch.sigmoid(F.linear(normed, injection_weight) / groups)
 
 
-def triton_wrapper(x, norm_weight, down_weight, up_weight, injection_weight=None, *, groups, hidden_size, eps):
-    """Run the lazily imported Triton-Ascend QHC implementation."""
+def triton_wrapper(
+    x, norm_weight, down_weight, up_weight, injection_weight=None, *, groups, hidden_size, eps, tuning=False
+):
+    """Run Triton-Ascend QHC with optional instance-local tiling improvements."""
     _validate(x, norm_weight, down_weight, up_weight, injection_weight, groups, hidden_size)
     if torch.is_autocast_enabled(x.device.type) and x.dtype != torch.get_autocast_dtype(x.device.type):
         raise ValueError("Fused QHC requires inputs/weights already in the autocast target dtype; use eager otherwise")
 
-    if x.dtype not in (torch.float32, torch.float16, torch.bfloat16):
-        raise ValueError("Triton QHC supports float32, float16 and bfloat16")
-    from .triton_npu import qhc_triton
+    if tuning:
+        if x.dtype not in (torch.float32, torch.bfloat16):
+            raise ValueError("Tuned QHC supports float32 and bfloat16")
+        from .triton_tuned import qhc_triton
+    else:
+        if x.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+            raise ValueError("Triton QHC supports float32, float16 and bfloat16")
+        from .triton_npu import qhc_triton
 
     return qhc_triton(
         x,

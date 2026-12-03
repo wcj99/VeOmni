@@ -691,9 +691,7 @@ token_logprobs_op = resolve_token_logprobs_op(device_type=logits.device.type)
 log_probs = token_logprobs_op(logits, labels, ignore_index=-100)
 
 # Model-facing chunked fused-linear helpers (optional impl or op override):
-log_probs, entropy = chunk_logprobs_function(
-    hidden_states, weights, labels, chunk_size=1024, impl=None
-)
+log_probs, entropy = chunk_logprobs_function(hidden_states, weights, labels, chunk_size=1024, impl=None)
 log_probs, entropy, distill, student_mass, teacher_mass = chunk_topk_distill_function(
     hidden_states, weights, labels, teacher_topk_ids, teacher_topk_log_probs, chunk_size=1024, impl=None
 )
@@ -1218,4 +1216,93 @@ unavailable. It preserves promoted-dtype multiplication followed by FP32
 scatter accumulation; the EP dispatcher casts the combined result back to the
 original token dtype. See [FP8 MoE](deepgemm_moe.md#whole-expert-fsdp-sharding-and-ep-combine).
 
-Qwen4-Exp QHC uses `model.ops_implementation.qhc_implementation`: `eager` (default), `triton` (Ascend), or `ascendc` (matching optional CANN QHC package). Selection is instance-local at model construction.
+Qwen4-Exp QHC uses `model.ops_implementation.qhc_implementation`: `eager` (default),
+`triton` (Ascend), or `ascendc` (matching optional CANN QHC package).
+Selection is instance-local at model construction.
+
+### Independent Qwen4-Exp HC optimization switches
+
+QHC tiling and residual injection have independent controls. Existing configs
+remain valid: `qhc_implementation: triton` with omitted or false
+`qhc_triton_tuning` uses the original padded Triton tiling, and omitted
+`hc_inject_implementation` defaults to `eager`, preserving the original
+broadcast multiply followed by residual add. The global QHC default remains
+`eager`; enabling one optimization does not enable the other.
+
+```yaml
+model:
+  ops_implementation:
+    qhc_implementation: triton
+    qhc_triton_tuning: true
+    hc_inject_implementation: triton
+```
+
+`qhc_triton_tuning` must be a boolean. Setting it to `true` requires
+`qhc_implementation: triton`; combining it with `eager` or `ascendc` is a
+configuration error. It is bound into the model's QHC handle as the `tuning`
+keyword. Different model instances can use different settings in one process.
+There is no separate `triton_tuned` registry implementation.
+
+Use these four combinations for an A/B experiment, keeping
+`qhc_implementation: triton` in all runs:
+
+| Run | `qhc_triton_tuning` | `hc_inject_implementation` |
+|---|---|---|
+| Existing baseline | `false` | `eager` |
+| QHC tiling only | `true` | `eager` |
+| Injection fusion only | `false` | `triton` |
+| Both optimizations | `true` | `triton` |
+
+Tuned QHC uses exact-width grouped RMSNorm and splits the post-processing
+columns where possible. At hidden width 2560 the post path uses five 512-column
+blocks. The planner reserves Unified Buffer headroom, retries recognized UB
+compiler failures with smaller row tiles, and updates the cached plan. A failure
+at one row or an unrelated compiler/runtime error is raised; it never silently
+switches to the old implementation.
+
+The QHC files share grouped RMS kernels, GEMM math and the autograd function in
+`veomni/ops/kernels/qhc/_common.py`. `triton_npu.py` retains the original
+planners, launch policy and post kernels; `triton_tuned.py` owns the tuned ones.
+Each autograd invocation retains its selected launch policy for backward.
+
+`hc_inject/standard/triton` fuses the residual injection after both attention and
+MLP, including first-order backward. It does not change expert routing or add any
+collective. Both new paths require Ascend NPU and Triton-Ascend; no TileLang
+package is needed. Tuned QHC and fused injection support BF16/FP32; legacy QHC
+also retains FP16 support. Fused injection requires matching device/dtype for all
+three operands and hidden width at most 4096. Explicitly selecting an unavailable
+implementation raises. Backend choices are bound when the model is constructed,
+so change the configuration and start a new model/job to switch implementations.
+
+The fused injection retains the input-dtype multiplication rounding before
+residual addition. Gradient reductions and the tuned RMSNorm reduction order can
+still differ numerically; validate outputs, all input/parameter gradients and a
+short training run. Double backward is not supported by the optimized paths.
+
+For an EP2, MBS8, 4096-token benchmark, keep forced routing balance, sequence
+parallelism, activation checkpointing, offload, effective tokens and gradient
+accumulation identical across all four runs. EP2 alone does not halve the local
+HC row count: with eight full sequences and no sequence/context sharding, it is
+32768. Dynamic packing or shorter samples can change that shape. Measure steady
+state after compilation/warmup, and report complete step time, useful tokens/s,
+MFU and peak memory. Operator parity tests do not establish end-to-end MFU gains
+or FSDP2/EP2 training convergence; those require a representative training run.
+
+Point compiler caches and temporary directories at an experiment-specific
+subdirectory of the authorized workspace before launching, for example:
+
+```bash
+mkdir -p /mnt/share/w00878026/Qwen3.8-perform/tmp/hc-ab
+export TMPDIR=/mnt/share/w00878026/Qwen3.8-perform/tmp/hc-ab
+export TMP=$TMPDIR TEMP=$TMPDIR
+export XDG_CACHE_HOME=$TMPDIR/cache
+export TRITON_CACHE_DIR=$TMPDIR/triton
+export ASCEND_CACHE_PATH=$TMPDIR/ascend
+export TORCHINDUCTOR_CACHE_DIR=$TMPDIR/inductor
+export TORCH_EXTENSIONS_DIR=$TMPDIR/extensions
+export ASCEND_PROCESS_LOG_PATH=$TMPDIR/logs
+export PYTHONDONTWRITEBYTECODE=1
+```
+
+This selection does not modify training batch sizes, balancing, checkpointing or
+offload settings, and it does not install dependencies or clear shared caches.

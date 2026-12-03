@@ -337,4 +337,32 @@ a last dimension from 1 to 4096, and FP16/BF16/FP32 inputs with same-dtype or
 FP32 weights. Unsupported inputs fail explicitly. See
 `docs/usage/gdn_gated_rmsnorm_triton.md` for usage and verification.
 
-QHC (`qhc/standard`): `eager`, `triton` (Ascend), `ascendc` (optional CANN QHC). Select with `qhc_implementation`; default eager.
+QHC (`qhc/standard`): `eager`, `triton` (Ascend), `ascendc` (optional CANN QHC).
+Select with `qhc_implementation`; the default is `eager`.
+
+### Opt-in Qwen4-Exp HC improvements
+
+With `model.ops_implementation.qhc_implementation: triton`, set the sibling
+boolean `qhc_triton_tuning: true` to use exact-width grouped RMSNorm, split
+post-processing columns and finite, cache-aware Unified Buffer recovery. The
+flag defaults to `false`, retaining the original Triton tiling. It is invalid
+with other QHC implementations. No `triton_tuned` registry row is exposed.
+
+`qhc/_common.py` shares the grouped RMS kernels, GEMMs and autograd function.
+`qhc/triton_npu.py` and `qhc/triton_tuned.py` own their respective planners,
+post kernels and launch policies. Each model binds its `tuning` keyword in an
+instance-local `VeomniOp`; the shared autograd function retains that invocation's
+policy for backward.
+
+`hc_inject/standard` accepts residual `(..., C*H)`, sublayer output `(..., H)` and
+injection weights `(..., C)`, returning the updated residual. Its `eager` row
+preserves the original broadcast multiply/add. Its opt-in Ascend `triton` row
+fuses forward and first-order backward without atomics or communication. Select
+it with `model.ops_implementation.hc_inject_implementation: triton`; this field
+defaults to `eager`, independently of QHC tuning. Both optimized paths use
+Triton-Ascend, require no TileLang package, and unavailable explicit selections
+fail clearly.
+
+See [independent HC switches](../../docs/design/op_selection.md#independent-qwen4-exp-hc-optimization-switches)
+for the four-way A/B matrix, numerical caveats and experiment setup. No
+end-to-end MFU improvement is implied by enabling either flag.

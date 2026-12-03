@@ -81,7 +81,7 @@ from veomni.models.transformers.qwen4_exp.packed_ple import (
     local_packed_positions,
 )
 from veomni.models.transformers.qwen4_exp.qsa_metadata import PreparedQSAMetadata, prepare_qsa_metadata
-from veomni.ops import VeomniOp
+from veomni.ops import OpsSelection, VeomniOp
 from veomni.ops.kernels.gated_delta_rule import GROUPED_VALUE_HEAD_IMPLS
 from veomni.utils import logging
 from veomni.utils.constants import IMAGE_INPUT_INDEX, VIDEO_INPUT_INDEX
@@ -1483,7 +1483,10 @@ class Qwen4ExpTextGatedResidual(nn.Module):
         self.input_mix_weight_up = nn.Linear(config.hc_lowrank, hc_hidden_size, bias=False)
         self.block_inject_weight = nn.Linear(hc_hidden_size, self.hc_count, bias=False) if use_combine else None
         self.qhc_implementation = config.ops_config.qhc_implementation
-        self.veomni_qhc = VeomniOp("qhc", "standard", self.qhc_implementation)
+        selection = self.qhc_implementation
+        if selection == "triton":
+            selection = OpsSelection(name=selection, kwargs={"tuning": config.ops_config.qhc_triton_tuning})
+        self.veomni_qhc = VeomniOp("qhc", "standard", selection)
 
     def forward(
         self, hyper_input: torch.Tensor
@@ -2072,6 +2075,7 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
         # CODEPATH: @ArthurZucker fix flagging for no reason here
         ple_layer_index = config.ple_layer_ids.index(layer_idx + 1) if layer_idx + 1 in config.ple_layer_ids else None
         self.ple = Qwen4ExpTextPLELayer(config, layer_idx, ple_layer_index) if ple_layer_index is not None else None
+        self.veomni_hc_inject = VeomniOp("hc_inject", "standard", config.ops_config.hc_inject_implementation)
         self.attn_hyper_connection = Qwen4ExpTextGatedResidual(config)
         self.mlp_hyper_connection = Qwen4ExpTextGatedResidual(config)
 
@@ -2141,14 +2145,12 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
                 **kwargs,
             )
 
-        injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-        hidden_states = hyper_input + injection.flatten(-2)
+        hidden_states = self.veomni_hc_inject(hyper_input, hidden_states, injection_weights)
 
         hidden_states, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states)
         hidden_states = self.mlp(hidden_states)
 
-        injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-        hidden_states = hyper_input + injection.flatten(-2)
+        hidden_states = self.veomni_hc_inject(hyper_input, hidden_states, injection_weights)
         return hidden_states
 
 

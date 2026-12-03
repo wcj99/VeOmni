@@ -1,130 +1,37 @@
 # Adapted from Ascend/MindSpeed-MM PR #3372 (Apache-2.0).
-# Upstream head: ae0baa568494c24281ae3204efe06c54d4f079ed
-"""Triton QHC implementation for Qwen3.8-Flash-Next.
-
-The public QHC module uses one custom autograd operator. The operator performs
-grouped RMSNorm, both low-rank projections, the injection projection, and the
-fused gated post-processing. Large projections remain on torch_npu GEMM because
-Triton-Ascend `tl.dot` measured substantially slower than the native Linear
-implementation on Ascend 910B3.
-"""
+"""Legacy padded QHC launch policy; default behavior and arithmetic are preserved."""
 
 from __future__ import annotations
 
 import torch
-import torch.nn.functional as F
 import triton
 import triton.language as tl
-from torch.autograd.function import once_differentiable
+
+from ._common import (
+    _dummy_injection,
+    _grouped_rmsnorm_backward_kernel,
+    _grouped_rmsnorm_forward_kernel,
+    _qhc_triton,
+    _QHCBackend,
+)
 
 
 _CORE_CACHE: dict[tuple[str, int | None], int] = {}
+
+
 _UB_CACHE: dict[tuple[str, int | None], int] = {}
+
+
 _RMS_FWD_PLAN_CACHE: dict[tuple, tuple] = {}
+
+
 _RMS_BWD_PLAN_CACHE: dict[tuple, tuple] = {}
+
+
 _POST_FWD_PLAN_CACHE: dict[tuple, tuple] = {}
+
+
 _POST_BWD_PLAN_CACHE: dict[tuple, tuple] = {}
-_DUMMY_INJECTION: dict[tuple[str, int | None], torch.Tensor] = {}
-
-
-@triton.jit(do_not_specialize=["num_rows"])
-def _grouped_rmsnorm_forward_kernel(
-    y_ptr,
-    x_ptr,
-    weight_ptr,
-    rstd_ptr,
-    num_rows,
-    row_stride,
-    eps,
-    n_groups: tl.constexpr,
-    group_size: tl.constexpr,
-    BLOCK_ROWS: tl.constexpr,
-    BLOCK_COLS: tl.constexpr,
-    EVEN_COLS: tl.constexpr,
-    STORE_RSTD: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    nprog = tl.num_programs(0)
-    row_step = nprog * BLOCK_ROWS
-    col_offsets = tl.arange(0, BLOCK_COLS)
-    col_mask = col_offsets < group_size
-
-    for group in tl.static_range(n_groups):
-        col0 = group * group_size
-        gamma = 1.0 + tl.load(
-            weight_ptr + col0 + col_offsets,
-            mask=col_mask,
-            other=0.0,
-        ).to(tl.float32)
-        group_rstd_ptr = rstd_ptr + group * num_rows
-        for row0 in range(pid * BLOCK_ROWS, num_rows, row_step):
-            rows = row0 + tl.arange(0, BLOCK_ROWS)
-            row_mask = rows < num_rows
-            mask = row_mask[:, None] if EVEN_COLS else row_mask[:, None] & col_mask[None, :]
-            offsets = rows[:, None] * row_stride + (col0 + col_offsets)[None, :]
-            x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-            variance = tl.sum(x * x, axis=1) / group_size
-            rstd = 1.0 / tl.sqrt(variance + eps)
-            y = x * rstd[:, None] * gamma[None, :]
-            tl.store(y_ptr + offsets, y, mask=mask)
-            if STORE_RSTD:
-                tl.store(group_rstd_ptr + rows, rstd, mask=row_mask)
-
-
-@triton.jit(do_not_specialize=["num_rows"])
-def _grouped_rmsnorm_backward_kernel(
-    grad_x_ptr,
-    grad_y_ptr,
-    x_ptr,
-    weight_ptr,
-    rstd_ptr,
-    partial_grad_weight_ptr,
-    num_rows,
-    row_stride,
-    n_groups: tl.constexpr,
-    group_size: tl.constexpr,
-    total_size: tl.constexpr,
-    BLOCK_ROWS: tl.constexpr,
-    BLOCK_COLS: tl.constexpr,
-    EVEN_COLS: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    nprog = tl.num_programs(0)
-    row_step = nprog * BLOCK_ROWS
-    col_offsets = tl.arange(0, BLOCK_COLS)
-    col_mask = col_offsets < group_size
-
-    for group in tl.static_range(n_groups):
-        col0 = group * group_size
-        gamma = 1.0 + tl.load(
-            weight_ptr + col0 + col_offsets,
-            mask=col_mask,
-            other=0.0,
-        ).to(tl.float32)
-        group_rstd_ptr = rstd_ptr + group * num_rows
-        grad_weight_accum = tl.zeros((BLOCK_COLS,), dtype=tl.float32)
-
-        for row0 in range(pid * BLOCK_ROWS, num_rows, row_step):
-            rows = row0 + tl.arange(0, BLOCK_ROWS)
-            row_mask = rows < num_rows
-            mask = row_mask[:, None] if EVEN_COLS else row_mask[:, None] & col_mask[None, :]
-            offsets = rows[:, None] * row_stride + (col0 + col_offsets)[None, :]
-            x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-            grad_y = tl.load(grad_y_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-            rstd = tl.load(group_rstd_ptr + rows, mask=row_mask, other=0.0)
-            grad_normalized = grad_y * gamma[None, :]
-            dot = tl.sum(grad_normalized * x, axis=1)
-            grad_x = rstd[:, None] * grad_normalized - x * dot[:, None] * (
-                rstd[:, None] * rstd[:, None] * rstd[:, None] / group_size
-            )
-            grad_weight_accum += tl.sum(grad_y * x * rstd[:, None], axis=0)
-            tl.store(grad_x_ptr + offsets, grad_x, mask=mask)
-
-        tl.store(
-            partial_grad_weight_ptr + pid * total_size + col0 + col_offsets,
-            grad_weight_accum,
-            mask=col_mask,
-        )
 
 
 @triton.jit(do_not_specialize=["num_rows"])
@@ -381,267 +288,122 @@ def _post_launch_plan(
     return plan
 
 
-def _dummy_injection(device: torch.device) -> torch.Tensor:
-    key = _device_key(device)
-    value = _DUMMY_INJECTION.get(key)
-    if value is None:
-        value = torch.zeros(1, dtype=torch.float32, device=device)
-        _DUMMY_INJECTION[key] = value
-    return value
-
-
-def _linear_backward(grad_output, input_tensor, weight):
-    grad_input = grad_output @ weight
-    grad_weight = grad_output.reshape(-1, grad_output.shape[-1]).transpose(0, 1) @ input_tensor.reshape(
-        -1, input_tensor.shape[-1]
+def _rms_forward(normed, hyper_input, norm_weight, rstd, num_rows, total_size, groups, hidden_size, eps):
+    block_rows, block_cols, nprog, even_cols = _rms_launch_plan(
+        num_rows, hidden_size, hyper_input.element_size(), hyper_input.device, backward=False
     )
-    return grad_input, grad_weight
-
-
-def _scaled_silu_backward(grad_output, preactivation, groups):
-    scaled = preactivation / groups
-    sigmoid = torch.sigmoid(scaled)
-    grad_scaled = sigmoid * (1.0 + scaled * (1.0 - sigmoid))
-    return grad_output * grad_scaled / groups
-
-
-class _QHCFusedFunction(torch.autograd.Function):
-    """First-order fused QHC autograd with native projection GEMMs."""
-
-    @staticmethod
-    def forward(
-        ctx,
+    _grouped_rmsnorm_forward_kernel[nprog,](
+        normed,
         hyper_input,
         norm_weight,
-        down_weight,
-        up_weight,
-        injection_weight,
-        groups,
-        hidden_size,
+        rstd,
+        num_rows,
+        total_size,
         eps,
-    ):
-        """Compute grouped normalization, native GEMMs and fused gating."""
-        hyper_input = hyper_input.contiguous()
-        num_rows = hyper_input.numel() // hyper_input.shape[-1]
-        total_size = hyper_input.shape[-1]
+        n_groups=groups,
+        group_size=hidden_size,
+        BLOCK_ROWS=block_rows,
+        BLOCK_COLS=block_cols,
+        EVEN_COLS=even_cols,
+        STORE_RSTD=True,
+    )
 
-        normed = torch.empty_like(hyper_input)
-        rstd = torch.empty(
-            (groups, num_rows),
-            device=hyper_input.device,
-            dtype=torch.float32,
-        )
-        if num_rows:
-            block_rows, block_cols, nprog, even_cols = _rms_launch_plan(
-                num_rows,
-                hidden_size,
-                hyper_input.element_size(),
-                hyper_input.device,
-                backward=False,
-            )
-            _grouped_rmsnorm_forward_kernel[(nprog,)](
-                normed,
-                hyper_input,
-                norm_weight,
-                rstd,
-                num_rows,
-                total_size,
-                eps,
-                n_groups=groups,
-                group_size=hidden_size,
-                BLOCK_ROWS=block_rows,
-                BLOCK_COLS=block_cols,
-                EVEN_COLS=even_cols,
-                STORE_RSTD=True,
-            )
 
-        down = F.linear(normed, down_weight)
-        activated = F.silu(down / groups)
-        up = F.linear(activated, up_weight)
+def _post_forward(
+    mixed, injection, up, normed, injection_logits, num_rows, total_size, groups, hidden_size, has_injection
+):
+    block_rows, block_cols, nprog, even_cols = _post_launch_plan(
+        num_rows, hidden_size, up.element_size(), up.device, backward=False
+    )
+    _qhc_post_forward_kernel[nprog,](
+        mixed,
+        injection,
+        up,
+        normed,
+        injection_logits if injection_logits is not None else _dummy_injection(up.device),
+        num_rows,
+        total_size,
+        n_groups=groups,
+        hidden_size=hidden_size,
+        BLOCK_ROWS=block_rows,
+        BLOCK_COLS=block_cols,
+        EVEN_COLS=even_cols,
+        HAS_INJECTION=has_injection,
+    )
 
-        has_injection = injection_weight is not None
-        if has_injection:
-            injection_logits = F.linear(normed, injection_weight)
-        else:
-            injection_logits = None
 
-        mixed = up.new_empty((*up.shape[:-1], hidden_size))
-        injection = up.new_empty((*up.shape[:-1], groups)) if has_injection else _dummy_injection(up.device)
-        if num_rows:
-            block_rows, block_cols, nprog, even_cols = _post_launch_plan(
-                num_rows,
-                hidden_size,
-                up.element_size(),
-                up.device,
-                backward=False,
-            )
-            _qhc_post_forward_kernel[(nprog,)](
-                mixed,
-                injection,
-                up,
-                normed,
-                injection_logits if injection_logits is not None else _dummy_injection(up.device),
-                num_rows,
-                total_size,
-                n_groups=groups,
-                hidden_size=hidden_size,
-                BLOCK_ROWS=block_rows,
-                BLOCK_COLS=block_cols,
-                EVEN_COLS=even_cols,
-                HAS_INJECTION=has_injection,
-            )
+def _post_backward(
+    grad_up,
+    grad_normed,
+    grad_mixed,
+    grad_injection,
+    up,
+    normed,
+    injection_logits,
+    num_rows,
+    total_size,
+    groups,
+    hidden_size,
+    has_injection,
+):
+    block_rows, block_cols, nprog, even_cols = _post_launch_plan(
+        num_rows, hidden_size, up.element_size(), up.device, backward=True
+    )
+    grad_injection_logits = (
+        torch.empty_like(injection_logits) if injection_logits is not None else _dummy_injection(up.device)
+    )
+    _qhc_post_backward_kernel[nprog,](
+        grad_up,
+        grad_normed,
+        grad_injection_logits,
+        grad_mixed.contiguous(),
+        grad_injection.contiguous() if grad_injection is not None else _dummy_injection(up.device),
+        up,
+        normed,
+        injection_logits if injection_logits is not None else _dummy_injection(up.device),
+        num_rows,
+        total_size,
+        n_groups=groups,
+        hidden_size=hidden_size,
+        BLOCK_ROWS=block_rows,
+        BLOCK_COLS=block_cols,
+        EVEN_COLS=even_cols,
+        HAS_INJECTION=has_injection,
+    )
+    return grad_injection_logits
 
-        saved = [
-            hyper_input,
-            normed,
-            rstd,
-            down,
-            activated,
-            up,
-            norm_weight,
-            down_weight,
-            up_weight,
-        ]
-        if injection_logits is not None:
-            saved.append(injection_logits)
-            saved.append(injection_weight)
-        ctx.save_for_backward(*saved)
-        ctx.has_injection = has_injection
-        ctx.groups = groups
-        ctx.hidden_size = hidden_size
-        ctx.total_size = total_size
-        ctx.num_rows = num_rows
-        if has_injection:
-            return mixed, injection
-        return mixed
 
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_mixed, grad_injection=None):
-        """Differentiate the fused QHC outputs."""
-        saved = ctx.saved_tensors
-        (
-            hyper_input,
-            normed,
-            rstd,
-            down,
-            activated,
-            up,
-            norm_weight,
-            down_weight,
-            up_weight,
-        ) = saved[:9]
-        if ctx.has_injection:
-            injection_logits, injection_weight = saved[9:11]
-        else:
-            injection_logits = None
-            injection_weight = None
+def _rms_backward(
+    grad_hyper_input, grad_normed, hyper_input, norm_weight, rstd, num_rows, total_size, groups, hidden_size
+):
+    block_rows, block_cols, nprog, even_cols = _rms_launch_plan(
+        num_rows, hidden_size, hyper_input.element_size(), hyper_input.device, backward=True
+    )
+    partial_grad_norm = torch.empty((nprog, total_size), device=hyper_input.device, dtype=torch.float32)
+    _grouped_rmsnorm_backward_kernel[nprog,](
+        grad_hyper_input,
+        grad_normed,
+        hyper_input,
+        norm_weight,
+        rstd,
+        partial_grad_norm,
+        num_rows,
+        total_size,
+        n_groups=groups,
+        group_size=hidden_size,
+        total_size=total_size,
+        BLOCK_ROWS=block_rows,
+        BLOCK_COLS=block_cols,
+        EVEN_COLS=even_cols,
+    )
+    return partial_grad_norm
 
-        grad_up = torch.empty_like(up)
-        grad_normed = torch.empty_like(normed)
-        if ctx.num_rows:
-            block_rows, block_cols, nprog, even_cols = _post_launch_plan(
-                ctx.num_rows,
-                ctx.hidden_size,
-                up.element_size(),
-                up.device,
-                backward=True,
-            )
-            grad_injection_logits = (
-                torch.empty_like(injection_logits) if injection_logits is not None else _dummy_injection(up.device)
-            )
-            _qhc_post_backward_kernel[(nprog,)](
-                grad_up,
-                grad_normed,
-                grad_injection_logits,
-                grad_mixed.contiguous(),
-                grad_injection.contiguous() if grad_injection is not None else _dummy_injection(up.device),
-                up,
-                normed,
-                injection_logits if injection_logits is not None else _dummy_injection(up.device),
-                ctx.num_rows,
-                ctx.total_size,
-                n_groups=ctx.groups,
-                hidden_size=ctx.hidden_size,
-                BLOCK_ROWS=block_rows,
-                BLOCK_COLS=block_cols,
-                EVEN_COLS=even_cols,
-                HAS_INJECTION=ctx.has_injection,
-            )
-        else:
-            grad_injection_logits = torch.empty_like(injection_logits) if ctx.has_injection else None
 
-        grad_activated = grad_up @ up_weight
-        grad_up_weight = grad_up.reshape(-1, up.shape[-1]).transpose(0, 1) @ activated.reshape(-1, activated.shape[-1])
-        grad_down = _scaled_silu_backward(grad_activated, down, ctx.groups)
-        grad_normed_down, grad_down_weight = _linear_backward(grad_down, normed, down_weight)
-        grad_normed += grad_normed_down
-
-        if ctx.has_injection:
-            grad_normed_injection, grad_injection_weight = _linear_backward(
-                grad_injection_logits, normed, injection_weight
-            )
-            grad_normed += grad_normed_injection
-        else:
-            grad_injection_weight = None
-
-        grad_hyper_input = torch.empty_like(hyper_input)
-        if ctx.num_rows:
-            block_rows, block_cols, nprog, even_cols = _rms_launch_plan(
-                ctx.num_rows,
-                ctx.hidden_size,
-                hyper_input.element_size(),
-                hyper_input.device,
-                backward=True,
-            )
-            partial_grad_norm = torch.empty(
-                (nprog, ctx.total_size),
-                device=hyper_input.device,
-                dtype=torch.float32,
-            )
-            _grouped_rmsnorm_backward_kernel[(nprog,)](
-                grad_hyper_input,
-                grad_normed,
-                hyper_input,
-                norm_weight,
-                rstd,
-                partial_grad_norm,
-                ctx.num_rows,
-                ctx.total_size,
-                n_groups=ctx.groups,
-                group_size=ctx.hidden_size,
-                total_size=ctx.total_size,
-                BLOCK_ROWS=block_rows,
-                BLOCK_COLS=block_cols,
-                EVEN_COLS=even_cols,
-            )
-            grad_norm_weight = partial_grad_norm.sum(dim=0).to(norm_weight.dtype)
-        else:
-            grad_norm_weight = torch.zeros_like(norm_weight)
-
-        return (
-            grad_hyper_input,
-            grad_norm_weight,
-            grad_down_weight,
-            grad_up_weight,
-            grad_injection_weight,
-            None,
-            None,
-            None,
-        )
+_BACKEND = _QHCBackend(_rms_forward, _post_forward, _post_backward, _rms_backward)
 
 
 def qhc_triton(hyper_input, norm_weight, down_weight, up_weight, injection_weight, groups, hidden_size, eps):
-    """Run fused QHC normalization and gating with native projections."""
-    if hyper_input.device.type not in ("npu", "privateuseone"):
-        raise ValueError("Triton QHC requires NPU inputs")
-    return _QHCFusedFunction.apply(
-        hyper_input,
-        norm_weight,
-        down_weight,
-        up_weight,
-        injection_weight,
-        groups,
-        hidden_size,
-        eps,
+    """Run QHC using this module's independent tiling and launch policy."""
+    return _qhc_triton(
+        hyper_input, norm_weight, down_weight, up_weight, injection_weight, groups, hidden_size, eps, _BACKEND
     )

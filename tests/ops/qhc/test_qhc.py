@@ -1,13 +1,15 @@
 """QHC eager/model wiring and Ascend forward/backward regression tests."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.ops import VeomniOp
+from veomni.ops import OpsSelection, VeomniOp
 from veomni.ops.kernels.qhc import eager
 from veomni.ops.kernels.qhc.ascendc import backward_from_cache
 from veomni.utils.device import IS_NPU_AVAILABLE
@@ -127,13 +129,16 @@ def test_ascendc_backward_math(combine):
 @pytest.mark.parametrize("rows", [0, 3])
 @pytest.mark.parametrize("loss_output", ["mixed", "both", "injection"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_triton_npu_parity(combine, rows, loss_output, dtype):
+@pytest.mark.parametrize("tuning", [False, True])
+def test_triton_npu_parity(combine, rows, loss_output, dtype, tuning):
     if not IS_NPU_AVAILABLE or not torch.npu.is_available():
         pytest.skip("Ascend device unavailable")
     if loss_output == "injection" and not combine:
         pytest.skip("No injection output")
     args = inputs("npu", dtype=dtype, combine=combine, rows=rows)
-    actual = VeomniOp("qhc", "standard", "triton")(*args, groups=2, hidden_size=13, eps=1e-6)
+    actual = VeomniOp("qhc", "standard", OpsSelection(name="triton", kwargs={"tuning": tuning}))(
+        *args, groups=2, hidden_size=13, eps=1e-6
+    )
     actual = actual if isinstance(actual, tuple) else (actual,)
     expected = reference(*args, 2, 13)
     for a, b in zip(actual, expected):
@@ -165,7 +170,8 @@ def test_fused_rejects_autocast_dtype_change():
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_triton_npu_model_dimensions(dtype):
+@pytest.mark.parametrize("tuning", [False, True])
+def test_triton_npu_model_dimensions(dtype, tuning):
     if not IS_NPU_AVAILABLE or not torch.npu.is_available():
         pytest.skip("Ascend device unavailable")
     torch.manual_seed(19)
@@ -174,14 +180,16 @@ def test_triton_npu_model_dimensions(dtype):
     args = [
         t.requires_grad_()
         for t in (
-            torch.randn(1, 2, width, device="npu", dtype=dtype),
+            torch.randn(1, 43, width, device="npu", dtype=dtype),
             torch.randn(width, device="npu", dtype=dtype) * 0.01,
             torch.randn(rank, width, device="npu", dtype=dtype) * 0.01,
             torch.randn(width, rank, device="npu", dtype=dtype) * 0.01,
             torch.randn(groups, width, device="npu", dtype=dtype) * 0.01,
         )
     ]
-    actual = VeomniOp("qhc", "standard", "triton")(*args, groups=groups, hidden_size=hidden, eps=1e-6)
+    actual = VeomniOp("qhc", "standard", OpsSelection(name="triton", kwargs={"tuning": tuning}))(
+        *args, groups=groups, hidden_size=hidden, eps=1e-6
+    )
     expected = reference(*args, groups, hidden)
     tol = 3e-5 if dtype == torch.float32 else 0.03
     for a, b in zip(actual, expected):
@@ -190,3 +198,69 @@ def test_triton_npu_model_dimensions(dtype):
     gb = torch.autograd.grad(sum(t.sum() for t in expected), args)
     for a, b in zip(ga, gb):
         torch.testing.assert_close(a, b, atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("memory_mode", ["checkpoint", "saved_tensor_offload"])
+def test_triton_npu_mixed_policies_preserve_backward_and_saved_tensors(monkeypatch, memory_mode):
+    """One graph retains both invocation policies through recompute or tensor hooks."""
+    if not IS_NPU_AVAILABLE or not torch.npu.is_available():
+        pytest.skip("Ascend device unavailable")
+    from veomni.ops.kernels.qhc import triton_npu, triton_tuned
+
+    events = []
+
+    def spy(label, stage, launch):
+        def call(*args, **kwargs):
+            events.append((label, stage))
+            return launch(*args, **kwargs)
+
+        return call
+
+    for label, backend in ((False, triton_npu), (True, triton_tuned)):
+        policy = backend._BACKEND
+        monkeypatch.setattr(
+            backend, "_BACKEND", type(policy)(*(spy(label, stage, getattr(policy, stage)) for stage in policy._fields))
+        )
+    handles = [
+        VeomniOp("qhc", "standard", OpsSelection(name="triton", kwargs={"tuning": tuning})) for tuning in (False, True)
+    ]
+    args = inputs("npu")
+
+    def run(*operands):
+        return tuple(output for handle in handles for output in handle(*operands, groups=2, hidden_size=13, eps=1e-6))
+
+    transferred = {"pack": 0, "unpack": 0}
+
+    def pack(tensor):
+        transferred["pack"] += 1
+        return tensor.device, tensor.detach().cpu()
+
+    def unpack(saved):
+        transferred["unpack"] += 1
+        device, tensor = saved
+        return tensor.to(device)
+
+    context = (
+        torch.autograd.graph.saved_tensors_hooks(pack, unpack)
+        if memory_mode == "saved_tensor_offload"
+        else nullcontext()
+    )
+    with context:
+        actual = checkpoint(run, *args, use_reentrant=False) if memory_mode == "checkpoint" else run(*args)
+        loss = sum((index + 1) * output.square().sum() for index, output in enumerate(actual))
+    expected = (*reference(*args, 2, 13), *reference(*args, 2, 13))
+    for a, b in zip(actual, expected):
+        torch.testing.assert_close(a, b, atol=3e-5, rtol=3e-4)
+    ga = torch.autograd.grad(loss, args)
+    gb = torch.autograd.grad(sum((index + 1) * output.square().sum() for index, output in enumerate(expected)), args)
+    for a, b in zip(ga, gb):
+        torch.testing.assert_close(a, b, atol=6e-5, rtol=5e-4)
+    for tuning in (False, True):
+        for stage in ("rms_forward", "post_forward", "post_backward", "rms_backward"):
+            assert (tuning, stage) in events
+        assert events.count((tuning, "rms_backward")) == 1
+        if memory_mode == "checkpoint":
+            assert events.count((tuning, "rms_forward")) >= 2
+    if memory_mode == "saved_tensor_offload":
+        assert transferred["pack"] > 0
+        assert transferred["unpack"] > 0

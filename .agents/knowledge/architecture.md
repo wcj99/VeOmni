@@ -415,4 +415,17 @@ GPUs and eager PyTorch on other devices, retaining FP32 accumulation.
 
 Checkpoint planners live in `veomni/checkpoint/planner.py`; generic logical-row clipping and padded restore live in `row_crop.py`. Model-owned converters opt in with `checkpoint_row_counts()`, without checkpoint-layer imports of model packages. See `docs/design/qwen4_exp_ple_2d_parallelism.md` (Checkpoint row contract section).
 
-Qwen4-Exp QHC: `veomni/ops/kernels/qhc/` owns eager and optional Ascend fusion. The standalone `veomni/models/transformers/qwen4_exp/modeling_qwen4_exp.py` selects an instance-local `VeomniOp` using `config.ops_config.qhc_implementation`.
+Qwen4-Exp QHC: `veomni/ops/kernels/qhc/` owns eager and optional Ascend fusion.
+The standalone `veomni/models/transformers/qwen4_exp/modeling_qwen4_exp.py`
+selects an instance-local `VeomniOp` using `config.ops_config.qhc_implementation`
+(`eager`, `triton`, or `ascendc`). The sibling boolean `qhc_triton_tuning`
+defaults to false and is valid only with `triton` when true; model construction
+binds it as a `tuning` row kwarg, keeping separate model instances independent.
+No `triton_tuned` implementation name is registered. `qhc/_common.py` owns the
+shared grouped RMS kernels, GEMM math and autograd function; `triton_npu.py`
+retains legacy tiling/post kernels and `triton_tuned.py` owns tuned planners,
+post kernels and UB recovery. Each autograd invocation keeps its launch policy
+for backward, including saved-tensor hooks and non-reentrant checkpointing.
+The separate `hc_inject` family implements residual multiply/add, selected by
+`hc_inject_implementation` (default `eager`, opt-in Ascend `triton`). These
+settings do not change routing balance, EP, checkpointing or offload policy.

@@ -53,6 +53,8 @@ _MLU = ("mlu", ())
 _BUILTIN_ENTRIES = (
     ("qhc", "standard", "eager", "any", _ANY, ()),
     ("qhc", "standard", "triton", "npu", _NPU, ("triton",)),
+    ("hc_inject", "standard", "eager", "any", _ANY, ()),
+    ("hc_inject", "standard", "triton", "npu", _NPU, ("triton",)),
     ("qhc", "standard", "ascendc", "npu", _NPU, ("cann_ops_transformer",)),
     ("moe_unpermute", "standard", "eager", "any", _ANY, ()),
     ("moe_unpermute", "standard", "triton", "cuda", _GPU_NVIDIA_SM70, ("triton",)),
@@ -336,3 +338,8 @@ def test_builtin_default_entries_are_exact():
     """Only the intended device rows set default=True."""
     actual = {key for key, entry in OP_REGISTRY._entries.items() if entry.default}
     assert actual == _BUILTIN_DEFAULT_ENTRIES
+
+
+def test_qhc_tiling_is_an_option_not_a_registered_backend():
+    names = {key[2] for key in OP_REGISTRY._entries if key[:2] == ("qhc", "standard")}
+    assert names == {"eager", "triton", "ascendc"}

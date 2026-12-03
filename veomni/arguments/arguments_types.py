@@ -1628,6 +1628,16 @@ class OpsImplementationConfig:
         default="eager",
         metadata={"help": "Qwen4-Exp QHC: eager (default), triton (Ascend), ascendc (optional CANN QHC package)."},
     )
+    qhc_triton_tuning: bool = field(
+        default=False,
+        metadata={"help": "Opt in to exact-width QHC tiling and UB retries. Requires qhc_implementation='triton'."},
+    )
+    hc_inject_implementation: str = field(
+        default="eager",
+        metadata={
+            "help": "Qwen4-Exp HC inject-add: eager (default, original multiply/add), triton (opt-in Ascend fusion)."
+        },
+    )
     rms_norm_implementation: Optional[str] = field(
         default=None,
         metadata={
@@ -1954,6 +1964,11 @@ class OpsImplementationConfig:
         compatibility are validated by instance-local ``VeomniOp``
         resolution — not duplicated here.
         """
+        if not isinstance(self.qhc_triton_tuning, bool):
+            raise ValueError("qhc_triton_tuning must be a boolean.")
+        if self.qhc_triton_tuning and self.qhc_implementation != "triton":
+            raise ValueError("qhc_triton_tuning=True requires qhc_implementation='triton'.")
+
         # No cross-family conflict needs rejecting here. ``deepgemm`` and
         # ``qat`` are two values of the same ``moe_implementation`` field, so they
         # cannot both be selected; ``linear_implementation`` and

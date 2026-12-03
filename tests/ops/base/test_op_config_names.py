@@ -44,6 +44,8 @@ _FIELD_TO_OP = {
     "mhc_implementation": "mhc",
     "moe_implementation": "moe_experts",
     "qsa_attention_implementation": "qsa_attention",
+    "qhc_implementation": "qhc",
+    "hc_inject_implementation": "hc_inject",
     "rms_norm_gated_implementation": "rms_norm_gated",
     "rms_norm_implementation": "rms_norm",
     "rotary_pos_emb_implementation": "rope",
@@ -90,7 +92,11 @@ def test_yaml_op_implementation_names_are_registered():
                 continue
 
             for field, implementation in implementations.items():
-                # Every op-selection field names a registered family, so an
+                if field == "qhc_triton_tuning":
+                    if not isinstance(implementation, bool):
+                        invalid.append(f"{path.relative_to(REPO_ROOT)}: {field} must be a boolean")
+                    continue
+                # Every other op-selection field names a registered family, so an
                 # unmapped key is a stale config rather than a field to skip.
                 op = _FIELD_TO_OP.get(field)
                 if op is None:
