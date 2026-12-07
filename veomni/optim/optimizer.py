@@ -950,6 +950,15 @@ def build_extra_parallel_fsdp2_optimizer(
     # ``step``, so there is no cross-leaf copy to serialize.
 
     def _build(groups: Sequence[Dict[str, Any]]) -> Optimizer:
+        host_params = [getattr(p, "_ple_cpu_offload", False) for group in groups for p in group["params"]]
+        if any(host_params):
+            if not all(host_params) or optimizer_type != "adamw":
+                raise ValueError("PLE CPU offload requires an all-host PLE group and optimizer.type=adamw.")
+            from .ple_sparse_adam import CpuSparseAdam
+
+            logger.info_rank0("PLE CPU offload uses CPU SparseAdam with weight_decay=0 for the host tables.")
+            host_groups = [{**group, "weight_decay": 0.0} for group in groups]
+            return CpuSparseAdam(host_groups, lr=lr, betas=betas, eps=eps)
         if optimizer_config is not None and optimizer_config.state_offload == "cpu":
             # Same outer dispatch as the dense path: offload decides placement,
             # the helper decides the algorithm.

@@ -62,7 +62,12 @@ def to_empty_preserving_spec_info(model: nn.Module, device: str | torch.device) 
     spec_infos = {
         name: spec_info for name, param in model.named_parameters() if (spec_info := getattr(param, "spec_info", None))
     }
-    model.to_empty(device=device)
+    if getattr(model, "_ple_cpu_offload", False):
+        from ..models.ple_cpu_offload import materialize_host_tables
+
+        materialize_host_tables(model, device)
+    else:
+        model.to_empty(device=device)
     if not spec_infos:
         return
     for name, param in model.named_parameters():
@@ -658,7 +663,11 @@ def parallelize_model_fsdp2(
         )
         # Add SpecInfo to extra_parallel modules,
         #   e.g. embed_tokens.weight, decoder.regular_mlp, decoder.embed_tokens.weight, and decoder.moe.experts
-        fqn2spec_info = parallel_plan.apply(model, parallel_state.extra_parallel_fsdp_device_mesh)
+        from ..models.ple_cpu_offload import host_ple_meshes
+
+        fqn2spec_info = parallel_plan.apply(
+            model, host_ple_meshes(model, parallel_state.extra_parallel_fsdp_device_mesh)
+        )
 
         model._fqn2spec_info = fqn2spec_info
         persistent_extra_parallel_params = {
@@ -1224,6 +1233,8 @@ def build_parallelize_model(
     should_skip_hf_weight_load: bool = False,
     freeze_ple_embeddings: bool = False,
     frozen_ple_dtype: Optional[str] = None,
+    ple_cpu_offload: bool = False,
+    ple_cpu_offload_config=None,
     **kwargs,
 ) -> "nn.Module":
     """Apply parallel strategies to the model.
@@ -1240,10 +1251,34 @@ def build_parallelize_model(
             enabled gradient checkpointing and before FSDP2 shards the blocks.
         expert_weight_fp8_all_gather: Gather weights of actual DeepGEMM experts in FP8.
             Ignored when the model contains no matching experts.
+        ple_cpu_offload: Keep persistent Qwen4-Exp PLE table shards on CPU.
         freeze_ple_embeddings: Freeze Qwen4-Exp PLE n-gram tables before parallelization.
         frozen_ple_dtype: Optional storage dtype (``"float32"`` or ``"bfloat16"``) applied
             to frozen PLE tables after parallelization and weight loading.
     """
+    from ..arguments.arguments_types import PLECPUOffloadConfig
+
+    ple_options = ple_cpu_offload_config or PLECPUOffloadConfig()
+    if any(vars(ple_options).values()) and not ple_cpu_offload:
+        raise ValueError("ple_cpu_offload_config optimizations require ple_cpu_offload=true")
+    if ple_options.prefetch and enable_gradient_checkpointing and kwargs.get("enable_reentrant", False):
+        raise ValueError("PLE prefetch requires gradient_checkpointing.enable_reentrant=false")
+    if ple_cpu_offload is not False:
+        from ..models.ple_cpu_offload import validate_ple_cpu_offload
+
+        ps = get_parallel_state()
+        validate_ple_cpu_offload(
+            model,
+            ple_cpu_offload,
+            fsdp_mode=ps.dp_mode,
+            ple_size=ps.extra_parallel_sizes.get("ple", 1),
+            fsdp_offload=kwargs.get("enable_fsdp_offload", False),
+            compile_enabled=compile_config is not None and compile_config.enable,
+        )
+        if ple_cpu_offload:
+            model._ple_cpu_offload = True
+            model._ple_options = ple_options
+
     from ..models.frozen_ple import validate_frozen_ple_config
 
     validate_frozen_ple_config(
@@ -1386,6 +1421,10 @@ def build_parallelize_model(
         from ..models.frozen_ple import prepare_ple_storage
         from ..utils.device import get_device_type
 
-        prepare_ple_storage(model, frozen_ple_dtype, expected_device=get_device_type())
+        prepare_ple_storage(model, frozen_ple_dtype, expected_device="cpu" if ple_cpu_offload else get_device_type())
 
+    if ple_cpu_offload:
+        from ..models.ple_cpu_offload import prepare_host_tables
+
+        prepare_host_tables(model)
     return model

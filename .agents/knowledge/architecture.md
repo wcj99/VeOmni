@@ -32,6 +32,8 @@ veomni/
 │   ├── context_parallel/  DeepSeek-V4 sparse-attention CP: window sharding and collectives
 │   └── sequence_parallel/  Ulysses SP: all-to-all head/seq exchange, async variants
 ├── models/      Model loading, standalone HF-derived modeling, and kernel-aware modules
+│   ├── ple_cpu_offload.py  Opt-in CPU DTensor PLE storage, host lookup and row-gradient ledger
+│   ├── ple_cpu_pipeline.py  Sender dedup, per-forward split prefetch, pinned async transfers and deferred row gradients
 │   ├── auto.py         High-level API: build_foundation_model, build_tokenizer, build_processor
 │   ├── registry.py     Import-time model/config/processor registries
 │   ├── model_runtime.py  VeOmniModelRuntime: the model-bound half of a job

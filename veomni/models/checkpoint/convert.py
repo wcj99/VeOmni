@@ -474,10 +474,17 @@ def export_weights(
         # unstaged ``full_tensor()`` all-gathers over gloo and hands CPU tensors to the
         # consumers (EP broadcast, quantization kernels), which require device tensors.
         if isinstance(param, DTensor):
-            if device is None:
-                device_type = get_device_type()
-                device = torch.device(device_type, get_device_id()) if device_type != "cpu" else torch.device("cpu")
-            unsharded_tensor = param.to(device, non_blocking=True).full_tensor()
+            if is_ple_table(name) and param.device_mesh.device_type == "cpu":
+                # Host PLE uses CPU process groups. Gather on that mesh so the
+                # table stays on the host throughout export.
+                unsharded_tensor = param.full_tensor()
+            else:
+                if device is None:
+                    device_type = get_device_type()
+                    device = (
+                        torch.device(device_type, get_device_id()) if device_type != "cpu" else torch.device("cpu")
+                    )
+                unsharded_tensor = param.to(device, non_blocking=True).full_tensor()
         else:
             unsharded_tensor = param
 

@@ -235,7 +235,15 @@ class VLMModelRuntime(VeOmniModelRuntime):
 
             # Parallelization can upcast frozen parameters. Apply the requested
             # table dtype after wrapping/loading and before optimizer construction.
-            prepare_ple_storage(self.model, self.train_args.frozen_ple_dtype, expected_device=get_device_type())
+            prepare_ple_storage(
+                self.model,
+                self.train_args.frozen_ple_dtype,
+                expected_device="cpu" if getattr(self.train_args, "ple_cpu_offload", False) else get_device_type(),
+            )
+            if getattr(self.train_args, "ple_cpu_offload", False):
+                from ..models.ple_cpu_offload import prepare_host_tables
+
+                prepare_host_tables(self.model)
 
         if param_groups is not None:
             return super()._build_optimizer(param_groups=param_groups)

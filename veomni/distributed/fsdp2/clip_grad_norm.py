@@ -250,6 +250,13 @@ def extra_parallel_fsdp2_clip_grad_norm(
             persistent_extra_parallel_total[para] = para_total
             logger.debug_rank0(f"{para} persistent 2D total grad norm: {para_total}")
 
+    if getattr(model, "_ple_cpu_offload", False):
+        from ...models.ple_cpu_offload import host_grad_stat
+
+        persistent_extra_parallel_total["ple"] = host_grad_stat(
+            model, norm_type, get_device_type(), ps.extra_parallel_flat_group("ple")
+        )
+
     if math.isinf(norm_type):
         # ``torch.maximum`` is a 2-arg elementwise op, not variadic. Unpacking
         # ``*extra_parallel_total.values(), *extra_parallel_replicated_total.values()``
@@ -280,6 +287,10 @@ def extra_parallel_fsdp2_clip_grad_norm(
     # Apply the same clip coefficient to all groups only when total_norm is finite;
     # multiplying by max_norm / (nan + 1e-6) would broadcast NaN into every parameter grad.
     if bool(torch.isfinite(total_norm).item()):
+        if getattr(model, "_ple_cpu_offload", False):
+            from ...models.ple_cpu_offload import clip_host_grads
+
+            clip_host_grads(model, max_norm, total_norm)
         for para in ps.extra_parallel_names:
             torch.nn.utils.clip_grads_with_norm_(extra_parallel_params[para], max_norm, total_norm, foreach=foreach)
             torch.nn.utils.clip_grads_with_norm_(

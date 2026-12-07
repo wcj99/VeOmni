@@ -478,5 +478,15 @@
       "-x",
       "tests/optim/test_swap_adamw_device.py"
     ]
+  },
+  {
+    "name": "ple-sparse-adam-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/optim/test_ple_sparse_adam.py"
+    ]
   }
 ]

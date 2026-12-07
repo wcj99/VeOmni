@@ -1232,8 +1232,33 @@ class CheckpointConfig:
 
 
 @dataclass
+class PLECPUOffloadConfig:
+    """Independent opt-in optimizations for the CPU PLE lookup pipeline."""
+
+    dedup: bool = False
+    prefetch: bool = False
+    prefetch_split: bool = False
+    async_transfer: bool = False
+    device_sort: bool = False
+    device_merge: bool = False
+
+    def __post_init__(self):
+        for name, value in vars(self).items():
+            if not isinstance(value, bool):
+                raise ValueError(f"ple_cpu_offload_config.{name} must be a boolean")
+        if self.prefetch_split and not self.prefetch:
+            raise ValueError("ple_cpu_offload_config.prefetch_split requires prefetch=true")
+
+
+@dataclass
 class TrainingArguments:
     """train.* — Top-level training configuration."""
+
+    ple_cpu_offload: bool = field(
+        default=False,
+        metadata={"help": "Keep Qwen4-Exp PLE tables on CPU and use row-sparse Adam for trainable tables."},
+    )
+    ple_cpu_offload_config: PLECPUOffloadConfig = field(default_factory=PLECPUOffloadConfig)
 
     dyn_bsz: bool = field(
         default=True,

@@ -233,7 +233,8 @@ def production_method(name, class_name=None, extra_namespace=None):
         (None, "qwen4_exp_text_decoder_layer_forward_patched"): ("Qwen4ExpTextDecoderLayer", "forward"),
         (None, "qwen4_exp_text_ple_layer_forward_patched"): ("Qwen4ExpTextPLELayer", "forward"),
         (None, "qwen4_exp_text_ple_layer_short_conv_patched"): ("Qwen4ExpTextPLELayer", "_short_conv"),
-        ("PatchedQwen4ExpTextNGramEmbedding", "forward"): ("Qwen4ExpTextNGramEmbedding", "forward"),
+        # Hash boundaries are now computed separately so prefetch can reuse them.
+        ("PatchedQwen4ExpTextNGramEmbedding", "forward"): ("Qwen4ExpTextNGramEmbedding", "_compute_ngram_ids"),
         ("PatchedQwen4ExpTextNGramEmbedding", "_shift_right_ignore_eos"): (
             "Qwen4ExpTextNGramEmbedding",
             "_shift_right_ignore_eos",
@@ -547,6 +548,7 @@ def test_production_cached_single_segment_decoder_keeps_attention_culen():
             self_attn=Attention(),
             mlp_hyper_connection=HyperConnection(),
             mlp=lambda hidden_states: hidden_states,
+            veomni_hc_inject=lambda residual, hidden_states, weights: residual,
         ),
         hidden_states,
         position_embeddings=(torch.zeros(1), torch.zeros(1)),

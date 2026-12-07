@@ -1659,6 +1659,10 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
         row_ids: torch.Tensor,
         output_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
+        if getattr(self, "_ple_cpu_offload", False):
+            from ...ple_cpu_offload import host_lookup
+
+            return host_lookup(self, shard_ids, row_ids, output_dtype)
         first_embedding = self.ngram_embedding["shard_0"]
         first_weight = first_embedding.weight
         if hasattr(first_weight, "to_local"):
@@ -1693,6 +1697,10 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
         row_ids: torch.Tensor,
         output_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
+        if getattr(self, "_ple_cpu_offload", False) and any(vars(self._ple_options).values()):
+            from ...ple_cpu_pipeline import prepare_lookup
+
+            return prepare_lookup(self, shard_ids, row_ids, output_dtype).finish()
         parallel_state = get_parallel_state()
         ple_size = parallel_state.extra_parallel_sizes.get("ple", 1)
         if ple_size == 1:
@@ -1782,7 +1790,7 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
         return returned_output
         # --- Patch.3 ---
 
-    def forward(
+    def _compute_ngram_ids(
         self,
         input_ids: torch.Tensor,
         past_key_values: Cache | None,
@@ -1868,7 +1876,41 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
             ngram_ids = torch.remainder(mixed_ids.unsqueeze(-1), head_vocab_sizes.view(1, 1, -1))
             blocks.append(ngram_ids + head_offsets.view(1, 1, -1))
 
-        ngram_ids = torch.cat(blocks, dim=-1)[:, -input_ids.shape[1] :]
+        return torch.cat(blocks, dim=-1)[:, -input_ids.shape[1] :]
+
+    def prefetch(self, input_ids, past_key_values=None, output_dtype=None, **kwargs):
+        """Prepare rows outside the decoder checkpoint, preserving packed/SP hashing."""
+        options = getattr(self, "_ple_options", None)
+        if options is None or not options.prefetch or past_key_values is not None:
+            return None
+        from ...ple_cpu_pipeline import prepare_lookup
+
+        ids = self._compute_ngram_ids(input_ids, past_key_values, **kwargs)
+        flat = ids.reshape(-1)
+        pending = prepare_lookup(
+            self,
+            torch.div(flat, self.rows_per_checkpoint_shard, rounding_mode="floor"),
+            flat.remainder(self.rows_per_checkpoint_shard),
+            output_dtype,
+        )
+        pending.shape = tuple(ids.shape)
+        return pending if options.prefetch_split else pending.finish()
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        past_key_values: Cache | None,
+        output_dtype: torch.dtype | None = None,
+        cu_seq_lens_q: torch.Tensor | None = None,
+        packed_seq_lens: list[int] | tuple[int, ...] | None = None,
+        packed_positions: torch.Tensor | None = None,
+        prefetched: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if prefetched is not None:
+            return prefetched
+        ngram_ids = self._compute_ngram_ids(
+            input_ids, past_key_values, output_dtype, cu_seq_lens_q, packed_seq_lens, packed_positions
+        )
         original_shape = ngram_ids.shape
         flat_ids = ngram_ids.reshape(-1)
         shard_ids = torch.div(flat_ids, self.rows_per_checkpoint_shard, rounding_mode="floor")
@@ -2020,6 +2062,7 @@ class Qwen4ExpTextPLELayer(nn.Module):
         packed_seq_lens: list[int] | tuple[int, ...] | None = None,
         packed_positions: torch.Tensor | None = None,
         packed_boundary_indices: torch.Tensor | None = None,
+        prefetched: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if packed_positions is not None and past_key_values is not None:
             raise NotImplementedError("Packed PLE boundaries cannot be combined with cached PLE state.")
@@ -2033,6 +2076,7 @@ class Qwen4ExpTextPLELayer(nn.Module):
             cu_seq_lens_q=cu_seq_lens_q,
             packed_seq_lens=packed_seq_lens,
             packed_positions=packed_positions,
+            prefetched=prefetched,
         )
         # --- Patch.1 ---
         key_normed = self.norm_key(self.key_proj(embeddings)).unflatten(-1, (self.hc_count, self.hidden_size))
@@ -2096,6 +2140,7 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
         conv_mask: torch.Tensor | None = None,
         past_key_values: Cache | None = None,
         ple_input_ids: torch.LongTensor | None = None,
+        ple_prefetched: torch.Tensor | None = None,
         cu_seq_lens_q: torch.Tensor | None = None,
         packed_seq_lens: list[int] | tuple[int, ...] | None = None,
         ple_packed_positions: torch.Tensor | None = None,
@@ -2120,6 +2165,7 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
                 packed_seq_lens=packed_seq_lens,
                 packed_positions=ple_packed_positions,
                 packed_boundary_indices=ple_packed_boundary_indices,
+                prefetched=ple_prefetched,
             )
         # --- Patch.1 ---
 
@@ -2416,7 +2462,24 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
             )
 
         # --- Patch.4: Run the patched decoder layers and restore the output layout. ---
-        for decoder_layer in self.layers[: self.config.num_hidden_layers]:
+        ple_prefetched = {}
+        if not cache_active and getattr(self, "_ple_prefetch_enabled", False):
+            for index, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
+                if decoder_layer.ple is not None:
+                    ple_prefetched[index] = decoder_layer.ple.ple_embedding.prefetch(
+                        ple_input_ids,
+                        output_dtype=hidden_states.dtype,
+                        cu_seq_lens_q=cu_seq_lens_q,
+                        packed_seq_lens=packed_seq_lens,
+                        packed_positions=ple_packed_positions,
+                    )
+
+        for index, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
+            prefetched = ple_prefetched.pop(index, None)
+            if prefetched is not None and not isinstance(prefetched, torch.Tensor):
+                # Finish before entering the checkpoint: backward reuses a tensor input,
+                # never repeats routing or consumes a mutable cache on recomputation.
+                prefetched = prefetched.finish()
             hidden_states = decoder_layer(
                 hidden_states,
                 position_embeddings=position_embeddings,
@@ -2426,6 +2489,7 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
                 conv_mask=conv_mask,
                 past_key_values=past_key_values,
                 ple_input_ids=ple_input_ids,
+                ple_prefetched=prefetched,
                 packed_seq_lens=packed_seq_lens,
                 ple_packed_positions=ple_packed_positions,
                 ple_packed_boundary_indices=ple_packed_boundary_indices,

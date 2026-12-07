@@ -450,6 +450,10 @@ class VeOmniModelRuntime:
         if hasattr(self.model, "get_parallel_plan"):
             cpu_load_param_name = getattr(self.model.get_parallel_plan(), "cpu_load_param_name", None)
         kwargs["cpu_load_param_name"] = cpu_load_param_name
+        kwargs["ple_cpu_offload"] = getattr(self.train_args, "ple_cpu_offload", False)
+        kwargs["ple_cpu_offload_config"] = getattr(self.train_args, "ple_cpu_offload_config", None)
+        if getattr(self.train_args, "ple_cpu_offload", False) and args.optimizer.type != "adamw":
+            raise ValueError("ple_cpu_offload currently requires optimizer.type=adamw for the dense parameters")
         if bool(args.lora_config):
             kwargs["adapter_path"] = args.lora_config.get("lora_adapter", None)
             kwargs["is_peft_model"] = True
