@@ -17,12 +17,16 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor
 
 from .....distributed.moe import cumsum_to_counts, dispatch_to_ep_class
+from .....distributed.moe.comm import all_to_all
+from .....distributed.moe.moe_utils import sort_chunks_by_idxs
 from .....distributed.parallel_state import get_parallel_state
 from ..shared.activation import is_silu
 from ..shared.swiglu import swiglu_oai
@@ -180,22 +184,36 @@ def _npu_fused_moe_forward(
     return hidden_states
 
 
-def _npu_expert_math(permute_tokens, cumsum, fc1_weight, fc2_weight, swiglu_limit=None, swiglu_alpha=None):
-    """Two Ascend grouped GEMMs with the gated activation between them.
+def _npu_ep_splits(selected_experts: Tensor, num_experts: int, ep_group: dist.ProcessGroup):
+    """Count every top-k slot sent by native permute, including repeated expert IDs."""
+    ep_size = dist.get_world_size(ep_group)
+    if num_experts % ep_size:
+        raise ValueError(f"num_experts ({num_experts}) must be divisible by EP size ({ep_size})")
+    local_experts = num_experts // ep_size
+    start = dist.get_rank(ep_group) * local_experts
+    counts = torch.bincount(selected_experts.reshape(-1), minlength=num_experts)
+    gathered = counts.new_empty((ep_size, num_experts))
+    dist.all_gather_into_tensor(gathered, counts, group=ep_group)
+    local_counts = gathered[:, start : start + local_experts]
+    # Keep the GMM group list on device. Transfer split metadata once for both
+    # all-to-alls and the source-rank <-> local-expert chunk permutations.
+    send_counts = counts.view(ep_size, local_experts).sum(dim=1)
+    group_list = local_counts.sum(dim=0)
+    metadata = torch.cat((send_counts, local_counts.reshape(-1))).cpu()
+    splits = metadata[ep_size:].view(ep_size, local_experts)
+    return metadata[:ep_size].tolist(), splits.sum(dim=1).tolist(), splits, group_list
 
-    Takes the shape ``dispatch_to_ep_class`` provides, so the all-to-all plumbing is
-    shared with the other rows. No custom backward is needed: ``npu_group_gemm`` is
-    Ascend's grouped matmul wrapped in ``GmmFunction``, which builds the graph itself.
 
-    The shared helper hands over a *cumulative* count, but ``npu_group_gemm`` pins
-    ``group_list_type=1`` -- per-group sizes, whose sum must equal the row count. So
-    the running total is subtracted back out here, exactly as ``MLUGroupGemm`` does
-    internally and ``_deepgemm_expert_math`` does explicitly.
-    """
-    counts = cumsum_to_counts(cumsum)
-    intermediate = npu_group_gemm(permute_tokens, fc1_weight, counts)
+def _npu_expert_math(tokens, counts, fc1_weight, fc2_weight, swiglu_limit, swiglu_alpha):
+    """Run both grouped GEMMs with per-expert counts (group_list_type=1)."""
+    intermediate = npu_group_gemm(tokens, fc1_weight, counts)
     activated = _swiglu(intermediate, swiglu_limit, swiglu_alpha)
     return npu_group_gemm(activated, fc2_weight, counts)
+
+
+def _npu_expert_math_from_cumsum(tokens, cumsum, *args):
+    """Adapt the shared EP dispatcher to Ascend group sizes."""
+    return _npu_expert_math(tokens, cumsum_to_counts(cumsum), *args)
 
 
 def npu_ep_fused_moe_forward(
@@ -211,23 +229,35 @@ def npu_ep_fused_moe_forward(
     swiglu_limit: float | None = None,
     swiglu_alpha: float | None = None,
 ) -> torch.Tensor:
-    """NPU expert-parallel fused MoE forward pass.
-
-    Accepts either split fc1 weights or a merged fc1_1_2_weight tensor. The all-to-all
-    plumbing is shared with every other fused row; only the per-rank math is Ascend's.
-    """
+    """Use the shared EP dispatcher unless native Ascend routing is explicitly enabled."""
     fc1_weight = _fc1_weight(fc1_1_weight, fc1_2_weight, fc1_1_2_weight).transpose(1, 2)
-    return dispatch_to_ep_class(
-        _npu_expert_math,
-        num_experts,
-        routing_weights,
-        selected_experts,
-        hidden_states,
-        fc1_weight,
-        fc2_weight.transpose(1, 2),
-        swiglu_limit,
-        swiglu_alpha,
+    expert_args = (fc1_weight, fc2_weight.transpose(1, 2), swiglu_limit, swiglu_alpha)
+    if os.environ.get("VEOMNI_NPU_MOE_NATIVE_EP", "0") != "1":
+        return dispatch_to_ep_class(
+            _npu_expert_math_from_cumsum, num_experts, routing_weights, selected_experts, hidden_states, *expert_args
+        )
+
+    import torch_npu
+
+    if ep_group is None:
+        ep_group = get_parallel_state().ep_group
+    send, receive, splits, group_list = _npu_ep_splits(selected_experts, num_experts, ep_group)
+    tokens, row_ids = torch_npu.npu_moe_token_permute(
+        hidden_states.reshape(-1, hidden_states.shape[-1]), selected_experts.to(torch.int32)
     )
+    tokens = all_to_all(ep_group, tokens, receive, send)
+
+    # All-to-all yields source-major chunks. GMM needs expert-major chunks.
+    ep_size, local_experts = splits.shape
+    indices = torch.arange(num_experts, device="cpu")
+    by_expert = indices.view(ep_size, local_experts).T.reshape(-1).tolist()
+    tokens = sort_chunks_by_idxs(tokens, splits.reshape(-1), by_expert)
+    tokens = _npu_expert_math(tokens, group_list, *expert_args)
+
+    by_source = indices.view(local_experts, ep_size).T.reshape(-1).tolist()
+    tokens = sort_chunks_by_idxs(tokens, splits.T.reshape(-1), by_source)
+    tokens = all_to_all(ep_group, tokens, send, receive)
+    return torch_npu.npu_moe_token_unpermute(tokens, row_ids, probs=routing_weights)
 
 
 def npu_fused_moe_forward(

@@ -157,6 +157,13 @@ token count. The Triton implementation fuses weighting with FP32 scatter
 accumulation and computes both token and router-weight gradients without
 expanded intermediate tensors. This optimization also applies to BF16 GEMMs.
 
+On Ascend, `fused_npu` uses the shared EP dispatcher by default. Set
+`VEOMNI_NPU_MOE_NATIVE_EP=1` on every rank to use native token permutation
+and weighted unpermutation for standard SiLU and SwiGLU-OAI experts. This
+path counts each top-k slot, including repeated expert IDs, without building
+a dense expert mask. Unset the variable or set it to `0` to restore the shared
+dispatcher. PyTorch's deterministic algorithm setting does not select the EP path.
+
 ## Registering an op
 
 Each row provides either:

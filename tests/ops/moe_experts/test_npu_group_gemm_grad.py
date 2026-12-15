@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from unittest.mock import patch
 
 import pytest
@@ -106,31 +107,51 @@ def test_grouped_gemm_saved_operands(grouped_inputs, need_dx, need_dw):
     assert sorted(packed) == sorted(expected)
 
 
-def _ep_grad_worker(frozen, empty_rank):
+def _ep_grad_worker(frozen, routing_case):
     rank = dist.get_rank()
     world = dist.get_world_size()
     _init_parallel_state(dp_size=world, dp_shard_size=world, extra_parallel_sizes=(world,))
     try:
-        _check_ep_gradients(rank, frozen, empty_rank)
+        with patch.dict(os.environ):
+            for flag in (None, "0", "1"):
+                if flag is None:
+                    os.environ.pop("VEOMNI_NPU_MOE_NATIVE_EP", None)
+                else:
+                    os.environ["VEOMNI_NPU_MOE_NATIVE_EP"] = flag
+                _check_ep_gradients(rank, frozen, routing_case, native=flag == "1")
     finally:
         clear_parallel_state()
 
 
-def _check_ep_gradients(rank, frozen, empty_rank):
+def _check_ep_gradients(rank, frozen, routing_case, *, native):
     generator = torch.Generator().manual_seed(63)
 
     def values(*shape):
         return (torch.randn(shape, generator=generator) * 0.25).bfloat16().to("npu")
 
-    num_experts, tokens, hidden_size, intermediate = 4, 8, 32, 32
-    owned = slice(2 * rank, 2 * (rank + 1))
+    num_experts = 6 if routing_case == "uneven_topk" else 4
+    tokens, hidden_size, intermediate = 8, 32, 32
+    local_experts = num_experts // 2
+    owned = slice(local_experts * rank, local_experts * (rank + 1))
     hidden = values(2, tokens, hidden_size)
     grad_output = values(2, tokens, hidden_size)
     gate_up = values(num_experts, 2 * intermediate, hidden_size)
     down = values(num_experts, hidden_size, intermediate)
-    routes = torch.arange(tokens, device="npu") % (2 if empty_rank else num_experts)
-    routes = routes.reshape(1, tokens, 1).expand(2, -1, -1).contiguous()
-    routing = torch.full_like(routes, 0.75, dtype=torch.bfloat16)
+    if routing_case == "uneven_topk":
+        # Three experts per rank make the forward and inverse chunk orders different.
+        # The last token on each rank repeats an expert and must retain both slot weights.
+        routes = torch.tensor(
+            [
+                [[0, 5], [1, 2], [0, 3], [4, 1], [2, 5], [5, 2], [0, 4], [2, 2]],
+                [[2, 1], [0, 3], [3, 5], [4, 5], [1, 0], [1, 5], [2, 3], [3, 3]],
+            ],
+            device="npu",
+        )
+        routing = torch.tensor([0.25, 0.5], dtype=torch.bfloat16, device="npu").expand_as(routes).contiguous()
+    else:
+        routes = torch.arange(tokens, device="npu") % (2 if routing_case == "empty_rank" else num_experts)
+        routes = routes.reshape(1, tokens, 1).expand(2, -1, -1).contiguous()
+        routing = torch.full_like(routes, 0.75, dtype=torch.bfloat16)
 
     upstream = hidden[rank].detach().requires_grad_()
     local_routing = routing[rank].detach().requires_grad_()
@@ -142,7 +163,11 @@ def _check_ep_gradients(rank, frozen, empty_rank):
         )
         actual.backward(grad_output[rank])
     assert all_to_all.call_count == 4
-    assert all_to_all.call_args_list[0].args[0].size(0) == ((2 * tokens if rank == 0 else 0) if empty_rank else tokens)
+    # Native routing sends every slot. The shared path combines duplicate slots per token.
+    local_ids = torch.arange(owned.start, owned.stop, device=routes.device)
+    local_slots = routes.unsqueeze(-1) == local_ids
+    expected_rows = local_slots if native else local_slots.any(dim=-2)
+    assert all_to_all.call_args_list[0].args[0].size(0) == expected_rows.sum().item()
 
     ref_hidden = hidden.float().requires_grad_()
     ref_gate_up = gate_up.float().requires_grad_(not frozen)
@@ -173,6 +198,6 @@ def _check_ep_gradients(rank, frozen, empty_rank):
 @pytest.mark.launch_plan(provider=from_parameter("world_size"))
 @pytest.mark.parametrize("world_size", [2])
 @pytest.mark.parametrize("frozen", [False, True], ids=["trainable", "frozen"])
-@pytest.mark.parametrize("empty_rank", [False, True], ids=["balanced", "empty_rank"])
-def test_ep_grouped_gemm_gradients(world_size, frozen, empty_rank):
-    torchrun(_ep_grad_worker, world_size, frozen, empty_rank)
+@pytest.mark.parametrize("routing_case", ["balanced", "empty_rank", "uneven_topk"])
+def test_ep_grouped_gemm_gradients(world_size, frozen, routing_case):
+    torchrun(_ep_grad_worker, world_size, frozen, routing_case)
