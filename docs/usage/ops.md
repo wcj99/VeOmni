@@ -27,6 +27,27 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 
 > **Non-EP `fused_triton` weighted gather**: On NVIDIA CUDA, non-EP `fused_triton` (plus `swiglu_oai`, `qat`, `moe_experts_lora` `fused_triton`, and `gpt_oss` `fused_quack`) fuses post-FC2 routing-weight scaling into the top-k gather/scatter kernels. ROCm and MLU retain the unfused `moe_gather`/`moe_scatter` fallback (no non-NVIDIA Triton CI coverage). Direct callers of these MoE entry points must pass `routing_weights` as a 2-D `[B*S, topk]` tensor matching `selected_experts.shape` rather than a flat 1-D tensor.
 
+## Qwen4-Exp QSA mask on Ascend
+
+To fuse mask index preparation in the `torch_npu` attention backend, replace
+the scalar `qsa_attention_implementation: torch_npu` with the mapping below.
+
+```yaml
+model:
+  ops_implementation:
+    qsa_attention_implementation:
+      name: torch_npu
+      kwargs:
+        use_triton_mask: true
+```
+
+An explicit YAML boolean takes precedence over `VEOMNI_QSA_TRITON_MASK`.
+Set it to `false` to force the native mask. With the scalar form or the
+option omitted, only `VEOMNI_QSA_TRITON_MASK=1` enables the optimization.
+The default is off. Enabling it requires Triton-Ascend. Indices with
+noncontiguous rows use the native path. The backward pass reuses the forward
+choice. This setting works independently of `qsa_indexer_implementation`.
+
 ## DeepSeek-V4 Lightning Indexer Training
 
 Set `model.model_config.dsa_indexer_loss: true` to train the Lightning Indexer.
