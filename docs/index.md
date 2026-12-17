@@ -22,6 +22,7 @@ get_started/installation/install.md
 
 usage/arguments.md
 usage/ops.md
+usage/gdn_gated_rmsnorm_triton.md
 usage/parallelism.md
 usage/checkpoint.md
 usage/trainer.md
