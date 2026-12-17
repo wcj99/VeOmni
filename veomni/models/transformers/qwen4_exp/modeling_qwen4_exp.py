@@ -978,7 +978,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         self.q_layernorm = Qwen4ExpTextRMSNorm(self.index_head_dim, eps=config.rms_norm_eps, config=config)
         self.k_layernorm = Qwen4ExpTextRMSNorm(self.index_head_dim, eps=config.rms_norm_eps, config=config)
         self.veomni_rope = VeomniOp("rope", "partial", config.ops_config.rotary_pos_emb_implementation)
-        self.veomni_qsa_indexer = VeomniOp("qsa_indexer", "standard", config.ops_config.qsa_indexer_implementation)
+        self.veomni_qsa_indexer = VeomniOp("qsa_indexer", "compressed", config.ops_config.qsa_indexer_implementation)
 
     def forward(
         self,
@@ -1045,9 +1045,6 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
             raise ValueError("Qwen4-Exp QSA metadata must be on the hidden states' device.")
         local_batch_ids = qsa_metadata.local_batch_ids
         local_block_starts = qsa_metadata.local_block_starts
-        block_segment_ids = qsa_metadata.block_segment_ids
-        block_starts = qsa_metadata.block_starts
-        local_segment_ids = qsa_metadata.local_segment_ids
         local_segment_starts = qsa_metadata.local_segment_starts
 
         halo = self.compress_ratio - 1
@@ -1091,37 +1088,14 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         output_width = self.token_budget + self.compress_ratio - 1
         query_positions = local_start + torch.arange(local_seq_len, device=hidden_states.device)
 
-        if block_starts.numel():
-            top_count = min(self.block_topk, block_starts.numel())
-            block_offsets = torch.arange(self.compress_ratio, dtype=torch.int32, device=hidden_states.device)
-            elements_per_query = max(1, batch_size * block_starts.numel() * self.index_n_heads)
-            query_chunk_size = max(1, min(local_seq_len, 16 * 1024 * 1024 // elements_per_query))
-            selected_chunks = []
-            for query_start in range(0, local_seq_len, query_chunk_size):
-                query_end = min(query_start + query_chunk_size, local_seq_len)
-                scores = torch.einsum(
-                    "blhd,nd->blnh",
-                    q[:, query_start:query_end].float(),
-                    pooled_keys[0].float(),
-                )
-                scores = torch.relu(scores).sum(dim=-1) / self.index_head_dim**0.5
-                visible = (block_segment_ids[None, None] == local_segment_ids[:, query_start:query_end, None]) & (
-                    block_starts[None, None] + self.compress_ratio - 1
-                    <= query_positions[None, query_start:query_end, None]
-                )
-                top_blocks, top_valid = self.veomni_qsa_indexer(scores, visible, top_count)
-                selected_starts = block_starts[top_blocks].to(torch.int32)
-                selected_chunk = selected_starts[..., None] + block_offsets
-                selected_chunks.append(selected_chunk.masked_fill(~top_valid[..., None], -1).flatten(-2))
-            selected_local = torch.cat(selected_chunks, dim=1)
-        else:
-            selected_local = torch.empty(
-                batch_size,
-                local_seq_len,
-                0,
-                dtype=torch.long,
-                device=hidden_states.device,
-            )
+        selected_local = self.veomni_qsa_indexer(
+            q,
+            pooled_keys,
+            query_positions,
+            metadata=qsa_metadata,
+            top_k=self.block_topk,
+            compress_ratio=self.compress_ratio,
+        )
 
         visible_count = query_positions[None] - local_segment_starts + 1
         tail_count = torch.remainder(visible_count, self.compress_ratio)
@@ -1256,6 +1230,9 @@ class Qwen4ExpTextAttention(nn.Module):
         # --- Patch.3 ---
         # The compact selection already encodes causality and packed-sample
         # boundaries, so the QSA op takes it instead of a dense mask.
+        qsa_kwargs = {}
+        if not sp_enabled and past_key_values is None and getattr(self.veomni_qsa_attn, "impl", None) == "torch_npu":
+            qsa_kwargs["packed_seq_lens"] = kwargs.get("packed_seq_lens")
         attn_output, attn_weights = self.veomni_qsa_attn(
             query_states,
             key_states,
@@ -1264,6 +1241,7 @@ class Qwen4ExpTextAttention(nn.Module):
             scaling=self.scaling,
             dropout=0.0 if not self.training else self.attention_dropout,
             attention_mask=attention_mask,
+            **qsa_kwargs,
         )
         # --- Patch.3 ---
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()

@@ -1820,7 +1820,7 @@ class OpsImplementationConfig:
             "help": "MiniMax sparse language attention. Defaults to NPU fusion on Ascend and PyTorch elsewhere."
         },
     )
-    qsa_attention_implementation: Literal["eager", "tilelang", "torch_npu"] = field(
+    qsa_attention_implementation: Optional[Literal["eager", "tilelang", "torch_npu"]] | OpsSelection = field(
         default="eager",
         metadata={
             "help": "Qwen4-Exp QSA sparse attention. 'eager' expands the compact global token "
@@ -1828,17 +1828,21 @@ class OpsImplementationConfig:
             "'tilelang' gathers the selected K/V rows instead (requires tilelang, bf16, NVIDIA CUDA). "
             "'torch_npu' prunes per-query-chunk KV intervals with an int8 scatter mask and runs "
             "torch_npu.npu_fusion_attention (requires bf16, Ascend NPU). "
+            "The torch_npu mapping accepts kwargs.use_triton_mask (boolean) to override "
+            "VEOMNI_QSA_TRITON_MASK for this model. It requires triton-ascend when enabled. "
             "Both fused backends cover training forward/backward only, no KV cache, and raise on an "
             "attention mask. Nonzero attention dropout falls back to eager with a warning."
         },
     )
-    qsa_indexer_implementation: Literal["eager"] = field(
+    qsa_indexer_implementation: Literal["eager", "cann"] = field(
         default="eager",
         metadata={
             "help": "Qwen4-Exp QSA block top-k. 'eager' masks invisible blocks with finite -1.0 "
             "and runs PyTorch topk. Visible scores are ReLU outputs (>= 0), so -1.0 stays below "
             "them without an -inf sentinel that faults Ascend TopKV2. On NPU the validity gather "
-            "uses int8. Projections, RoPE, and the compressed-row gather stay in the model."
+            "uses int8. 'cann' selects complete blocks with LightningIndexerV2 on Ascend NPU "
+            "(cann_ops_transformer, bf16/fp16, head dim 128, up to 64 heads, compression 1/4/128, "
+            "up to 8192 blocks). Projections, RoPE, and the compressed-row gather stay in the model."
         },
     )
     dsa_indexer_implementation: Literal["eager", "cudnn", "cann", "tilelang", "triton"] = field(
@@ -1987,7 +1991,13 @@ class OpsImplementationConfig:
     )
 
     def _normalize_selections(self) -> None:
-        """Convert mapping-form per-site op fields into ``OpsSelection``."""
+        """Convert mapping-form op fields into ``OpsSelection``."""
+        qsa = self.qsa_attention_implementation
+        if isinstance(qsa, dict):
+            if qsa.keys() - {"name", "kwargs", "overrides"} or not isinstance(qsa.get("kwargs", {}), dict):
+                raise ValueError("Set the QSA mask flag under qsa_attention_implementation.kwargs.use_triton_mask.")
+            self.qsa_attention_implementation = OpsSelection.from_config_value(qsa)
+
         for field_name in self._PER_SITE_FIELDS:
             value = getattr(self, field_name)
             if isinstance(value, dict):
@@ -2097,6 +2107,15 @@ class OpsImplementationConfig:
                         seen.append(candidate)
                 return seen
             return [value]
+
+        qsa = self.qsa_attention_implementation
+        if isinstance(qsa, OpsSelection):
+            if qsa.name != "torch_npu" or qsa.overrides:
+                raise ValueError("QSA attention mappings require name='torch_npu' and do not support site overrides.")
+            if qsa.kwargs.keys() - {"use_triton_mask"} or not isinstance(
+                qsa.kwargs.get("use_triton_mask", False), bool
+            ):
+                raise ValueError("qsa_attention_implementation.kwargs only accepts a boolean use_triton_mask.")
 
         for field_name in ("dllm_hole_attention_implementation", "wide_varlen_attention_implementation"):
             value = getattr(self, field_name)

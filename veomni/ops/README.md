@@ -63,6 +63,7 @@ when the selected implementation runs.
 | `mhc` | `pre`, `post`, `head`, `collapse` | `eager`, `tilelang` (TileKernels on SM90+), `triton` (ROCm, DeepSeek-V4 `pre`, `post`, `head` only), `cann` (`head` / `collapse` and `pre(..., collapse=False)` run eager math) |
 | `qsa_attention` | `standard` | `eager`, `tilelang` (NVIDIA CUDA), `torch_npu` (Ascend NPU) |
 | `qsa_indexer` | `standard` | `eager` |
+| `qsa_indexer` | `compressed` | `eager`, `cann` (Ascend NPU) |
 | `minimax_sparse_indexer` | `standard` | `eager` |
 | `minimax_sparse_attention` | `standard` | `eager`, `torch_npu` (Ascend default) |
 
@@ -94,11 +95,19 @@ atomic scatter, at the cost of sorting and a partial-gradient workspace.
 `torch_npu` prunes each query chunk's `[lo, hi)` KV interval (128-token
 aligned), builds a local boolean mask via `int8` scatter, and calls
 `torch_npu.npu_fusion_attention` / `npu_fusion_attention_grad` without forward
-replay.
+replay. The optional `use_triton_mask` row kwarg fuses slot preparation for
+contiguous rows on Ascend and reinterprets contiguous 0/1 bytes as booleans.
+It overrides `VEOMNI_QSA_TRITON_MASK` per handle. See the
+[QSA mask configuration](../../docs/usage/ops.md#qwen4-exp-qsa-mask-on-ascend).
 
-`qsa_indexer` is the block top-k in front of that selection. It receives
-ReLU block scores and a visibility mask. Projections, RoPE, packed metadata,
-and the compressed-row gather stay in the model. `eager` fills invisible
+The `compressed` variant of `qsa_indexer` selects complete blocks from queries
+and gathered compressed keys. The model supplies the packed layout, handles
+RoPE and the Ulysses/CP gather, and appends the causal tail to int32 indices.
+On Ascend, `cann` uses `cann_ops_transformer` LightningIndexerV2 per sample,
+skipping the kernel on rows that can see at most the block budget. This
+optional dependency is outside the default GPU CI coverage. The `eager`
+path chunks FP32 scores and reuses the `standard` variant's top-k function
+with ReLU block scores and a visibility mask. `eager` fills invisible
 blocks with `-1.0`, which stays below ReLU scores (`>= 0`) and avoids the
 `-inf` rows that fault Ascend `TopKV2`. The NPU validity gather uses `int8`.
 

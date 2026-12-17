@@ -26,6 +26,13 @@ def test_cached_layout_matches_reference(segments, world):
         assert metadata.counts == tuple(sum(x[2] // local == owner for x in reference) for owner in range(world))
         assert metadata.section_sizes == tuple(map(len, sections))
         assert metadata.flat_metadata == tuple(value for section in sections for value in section)
+        for segment in metadata.local_segments:
+            batch, start, end = segments[segment.segment_id]
+            assert segment.batch == batch and segment.start == start
+            assert segment.begin + rank * local == start + segment.query_offset
+            assert segment.end + rank * local == min(end, (rank + 1) * local)
+            keys = [row for begin, finish in segment.key_ranges for row in gathered[begin:finish]]
+            assert keys == [row for row in reference if row[0] == segment.segment_id]
 
 
 def test_cache_is_bounded_and_packing_sensitive():

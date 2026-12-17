@@ -15,8 +15,23 @@
 
 import functools
 from dataclasses import dataclass
+from itertools import groupby
+from operator import itemgetter
+from typing import NamedTuple
 
 import torch
+
+
+class LocalQSASegment(NamedTuple):
+    """Local query slice and its complete blocks in the owner-major gather."""
+
+    segment_id: int
+    batch: int
+    start: int
+    begin: int
+    end: int
+    query_offset: int
+    key_ranges: tuple[tuple[int, int], ...]
 
 
 @dataclass(frozen=True)
@@ -24,6 +39,7 @@ class HostQSAMetadata:
     counts: tuple[int, ...]
     flat_metadata: tuple[int, ...]
     section_sizes: tuple[int, ...]
+    local_segments: tuple[LocalQSASegment, ...]
 
 
 @dataclass(frozen=True)
@@ -38,6 +54,7 @@ class PreparedQSAMetadata:
     block_starts: torch.Tensor
     local_segment_ids: torch.Tensor
     local_segment_starts: torch.Tensor
+    local_segments: tuple[LocalQSASegment, ...]
 
 
 @functools.lru_cache(maxsize=2)
@@ -53,6 +70,25 @@ def cached_host_metadata(
             owned[start // local_seq_len].append((segment_id, batch_idx, start))
     owned_blocks = owned[rank]
     gathered_blocks = tuple(block for bucket in owned for block in bucket)
+    # A packed sample can occupy disjoint runs when owners interleave batch
+    # rows. Compute these ranges once on the host, never inside a decoder layer.
+    key_ranges = [[] for _ in segments]
+    cursor = 0
+    for segment_id, run in groupby(gathered_blocks, key=itemgetter(0)):
+        stop = cursor + sum(1 for _ in run)
+        key_ranges[segment_id].append((cursor, stop))
+        cursor = stop
+    local_start = rank * local_seq_len
+    local_segments = []
+    for segment_id, (batch, start, end) in enumerate(segments):
+        begin = max(start, local_start) - local_start
+        finish = min(end, local_start + local_seq_len) - local_start
+        if begin < finish:
+            local_segments.append(
+                LocalQSASegment(
+                    segment_id, batch, start, begin, finish, local_start + begin - start, tuple(key_ranges[segment_id])
+                )
+            )
     sections = (
         tuple(batch_idx for _, batch_idx, _ in owned_blocks),
         tuple(start for _, _, start in owned_blocks),
@@ -63,6 +99,7 @@ def cached_host_metadata(
         tuple(len(bucket) for bucket in owned),
         tuple(value for section in sections for value in section),
         tuple(len(section) for section in sections),
+        tuple(local_segments),
     )
 
 
@@ -107,13 +144,9 @@ def prepare_qsa_metadata(
     local_batch_ids, local_block_starts, block_segment_ids, block_starts = flat.split(host.section_sizes)
     local_segment_ids = torch.empty((batch_size, local_seq_len), dtype=torch.long, device=device)
     local_segment_starts = torch.empty_like(local_segment_ids)
-    local_start = rank * local_seq_len
-    for segment_id, (batch_idx, start, end) in enumerate(segments):
-        begin = max(start, local_start) - local_start
-        finish = min(end, local_start + local_seq_len) - local_start
-        if begin < finish:
-            local_segment_ids[batch_idx, begin:finish] = segment_id
-            local_segment_starts[batch_idx, begin:finish] = start
+    for segment in host.local_segments:
+        local_segment_ids[segment.batch, segment.begin : segment.end] = segment.segment_id
+        local_segment_starts[segment.batch, segment.begin : segment.end] = segment.start
     return PreparedQSAMetadata(
         (batch_size, local_seq_len, compress_ratio, rank, world_size),
         host.counts,
@@ -123,4 +156,5 @@ def prepare_qsa_metadata(
         block_starts,
         local_segment_ids,
         local_segment_starts,
+        host.local_segments,
     )

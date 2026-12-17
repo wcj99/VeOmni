@@ -34,7 +34,7 @@ def test_compact_qsa_finite_mask_matches_inf_packed_selection(monkeypatch):
         q_layernorm=torch.nn.Identity(),
         k_layernorm=torch.nn.Identity(),
         veomni_rope=lambda q, k, cos, sin, **kwargs: (q, k),
-        veomni_qsa_indexer=resolve_op("qsa_indexer", "standard", "eager").wrapper,
+        veomni_qsa_indexer=resolve_op("qsa_indexer", "compressed", "eager").wrapper,
     )
     positions = (torch.ones(1, 25, 2), torch.zeros(1, 25, 2))
     boundaries = torch.tensor([0, 9, 25], dtype=torch.int32)
@@ -43,16 +43,16 @@ def test_compact_qsa_finite_mask_matches_inf_packed_selection(monkeypatch):
         top_blocks = scores.masked_fill(~visible, float("-inf")).topk(top_count, dim=-1).indices
         return top_blocks, visible.gather(-1, top_blocks)
 
-    indexer.veomni_qsa_indexer = inf_selection
-    expected = modeling.Qwen4ExpTextQSAIndexer.forward(
-        indexer,
-        hidden,
-        positions,
-        attention_mask=None,
-        past_key_values=None,
-        cu_seq_lens_q=boundaries,
-    )
-    indexer.veomni_qsa_indexer = resolve_op("qsa_indexer", "standard", "eager").wrapper
+    with monkeypatch.context() as reference:
+        reference.setattr("veomni.ops.kernels.qsa_indexer.standard.eager.wrapper", inf_selection)
+        expected = modeling.Qwen4ExpTextQSAIndexer.forward(
+            indexer,
+            hidden,
+            positions,
+            attention_mask=None,
+            past_key_values=None,
+            cu_seq_lens_q=boundaries,
+        )
 
     orig_topk = torch.Tensor.topk
     topk_inputs: list[torch.Tensor] = []
@@ -120,7 +120,7 @@ def _native_indexer_worker(rank, world_size, endpoint):
             q_layernorm=torch.nn.Identity(),
             k_layernorm=torch.nn.Identity(),
             veomni_rope=lambda q, k, cos, sin, **kwargs: (q, k),
-            veomni_qsa_indexer=resolve_op("qsa_indexer", "standard", "eager").wrapper,
+            veomni_qsa_indexer=resolve_op("qsa_indexer", "compressed", "eager").wrapper,
         )
         gather = torch.Tensor.gather
         bool_calls = []
