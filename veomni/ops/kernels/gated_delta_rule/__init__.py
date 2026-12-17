@@ -49,6 +49,13 @@ from .rms_norm_gated.standard import fla as rms_fla
 from .rms_norm_gated.standard import torch_npu as rms_torch_npu
 
 
+def _rms_triton(x, gate, weight, bias=None, *, eps=1e-6, activation="silu"):
+    # Load the Triton JIT kernels only when the Ascend row is selected.
+    from .rms_norm_gated.standard.triton import wrapper
+
+    return wrapper(x, gate, weight, bias, eps=eps, activation=activation)
+
+
 _GPU = GpuKernelRequirement()
 _FLASH_QLA_GPU = GpuKernelRequirement(platforms=(NvidiaGpuPlatform(min_cc=90, max_cc=100),))
 
@@ -106,6 +113,16 @@ register_op(
     description="Fused RMSNorm using torch_npu; SiLU uses npu_swiglu and sigmoid uses the eager gate",
     wrapper=rms_torch_npu.wrapper,
     requirement=NpuKernelRequirement(),
+)
+
+register_op(
+    "rms_norm_gated",
+    "standard",
+    "triton",
+    description="Ascend Triton fused RMSNorm, affine scale, and SiLU/sigmoid gate",
+    wrapper=_rms_triton,
+    requirement=NpuKernelRequirement(),
+    requires=("triton",),
 )
 
 register_op(

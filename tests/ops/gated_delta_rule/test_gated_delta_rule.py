@@ -204,8 +204,11 @@ def test_rms_norm_gated_npu_matches_eager(shape):
 
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="rms_norm_gated npu needs torch_npu")
 @pytest.mark.parametrize("activation", ["silu", "sigmoid"])
-def test_rms_norm_gated_npu_bf16_weight_gradient(activation):
+@pytest.mark.parametrize("implementation", ["torch_npu", "triton"])
+def test_rms_norm_gated_npu_bf16_weight_gradient(activation, implementation):
     """The gate gradient must reach the RMSNorm weight reduction before BF16 rounding."""
+    if implementation == "triton":
+        _require_npu_gdr_dependencies()
     generator = torch.Generator().manual_seed(0)
     shape = (130 * 32, 128)
     x = torch.randn(shape, generator=generator).bfloat16()
@@ -219,7 +222,7 @@ def test_rms_norm_gated_npu_bf16_weight_gradient(activation):
     reference = torch.autograd.grad(normalized * weight_ref * gate_ref, weight_ref, upstream.double())[0]
 
     weight_npu = weight.to("npu").requires_grad_()
-    npu = resolve_op("rms_norm_gated", "standard", "torch_npu").wrapper
+    npu = resolve_op("rms_norm_gated", "standard", implementation).wrapper
     actual = npu(x.to("npu"), gate.to("npu"), weight_npu, activation=activation)
     gradient = torch.autograd.grad(actual, weight_npu, upstream.to("npu"))[0].cpu()
     assert gradient.dtype == torch.bfloat16
