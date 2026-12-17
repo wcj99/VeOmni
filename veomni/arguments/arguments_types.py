@@ -1699,6 +1699,14 @@ class OpsImplementationConfig:
             "Unset: 'liger_kernel' on GPU/MLU, 'chunk_loss' on NPU."
         },
     )
+    hc_inject_implementation: Literal["eager", "triton"] = field(
+        default="eager",
+        metadata={
+            "help": "Qwen4-Exp residual injection after attention and MLP. 'eager' uses broadcast multiplication "
+            "and addition. 'triton' combines both operations on Ascend for BF16 and FP32, "
+            "and supports FP16 on A3 with up to 16 streams."
+        },
+    )
     rms_norm_implementation: Optional[str] = field(
         default=None,
         metadata={
@@ -2129,7 +2137,11 @@ class OpsImplementationConfig:
             ):
                 raise ValueError("qsa_attention_implementation.kwargs only accepts a boolean use_triton_mask.")
 
-        for field_name in ("dllm_hole_attention_implementation", "wide_varlen_attention_implementation"):
+        for field_name in (
+            "dllm_hole_attention_implementation",
+            "hc_inject_implementation",
+            "wide_varlen_attention_implementation",
+        ):
             value = getattr(self, field_name)
             if value not in ("eager", "triton"):
                 raise ValueError(f"{field_name}={value!r} is invalid; expected one of ['eager', 'triton'].")

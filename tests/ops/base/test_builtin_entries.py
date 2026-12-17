@@ -162,6 +162,8 @@ _BUILTIN_ENTRIES = (
     ("chunk_gated_delta_rule", "standard", "fla_npu", "npu", _NPU, ("fla_npu", "triton")),
     ("load_balancing_loss", "standard", "eager", "any", _ANY, ()),
     ("load_balancing_loss", "standard", "triton", "cuda", _GPU, ("triton",)),
+    ("hc_inject", "standard", "eager", "any", _ANY, ()),
+    ("hc_inject", "standard", "triton", "npu", _NPU, ("triton",)),
     ("chunk_kda", "kimi_k3", "eager", "any", _ANY, ()),
     ("chunk_kda", "kimi_k3", "fla", "cuda", _GPU, ("fla",)),
     ("chunk_kda", "kimi_k3", "ascendc", "npu", _NPU, ("fla_npu", "triton_ascend_kernels")),

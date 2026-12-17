@@ -115,6 +115,13 @@ QSA layers and checkpoint recomputation. Only rank-local query segment maps are
 materialized. Device tensors are not cached across forwards; direct indexer
 calls prepare their own metadata through the same validated path.
 
+## Residual injection on Ascend
+
+`model.ops_implementation.hc_inject_implementation` controls the residual
+update after each attention and MLP sublayer, independently of the input
+mixer. Choose `eager` (default) or `triton` for fused multiplication and
+addition on Ascend. See [supported shapes and dtypes](../../../../docs/usage/ops.md#qwen4-exp-residual-injection).
+
 ## Two-device pipeline regression
 
 Run the daily toy regression with:

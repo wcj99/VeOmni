@@ -16,6 +16,7 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 | Cross-entropy loss | `cross_entropy_loss_implementation` | `eager`, `liger_kernel`, `chunk_loss` | `liger_kernel` (GPU/MLU), `chunk_loss` (NPU) |
 | Load-balancing loss | `load_balancing_loss_implementation` | `eager`, `triton` | `triton` (GPU), `eager` (NPU) |
 | KV / indexer round | `kv_round_implementation` | `none`, `eager`, `triton` | `none` |
+| Qwen4-Exp HC injection | `hc_inject_implementation` | `eager`, `triton` (Ascend) | `eager` |
 | Gated RMSNorm | `rms_norm_gated_implementation` | `eager`, `fla`, `torch_npu`, [`triton`](gdn_gated_rmsnorm_triton.md) (Ascend) | `fla` (GPU) |
 | Causal Conv1D | `causal_conv1d_implementation` | `eager`, `fla`, `triton` | `fla` (GPU) |
 | Gated delta rule | `chunk_gated_delta_rule_implementation` | `eager`, `fla`, `flash_qla`, `triton`, `fla_npu` | `fla` (GPU) |
@@ -68,6 +69,25 @@ option omitted, only `VEOMNI_QSA_TRITON_MASK=1` enables the optimization.
 The default is off. Enabling it requires Triton-Ascend. Indices with
 noncontiguous rows use the native path. The backward pass reuses the forward
 choice. This setting works independently of `qsa_indexer_implementation`.
+
+## Qwen4-Exp residual injection
+
+Set `--model.ops_implementation.hc_inject_implementation triton` to fuse
+broadcast multiplication and residual addition after both attention and MLP.
+This selection is independent of the input mixer. The default `eager` keeps
+the original PyTorch expression.
+
+The Ascend Triton kernel supports first-order gradients. All inputs must
+have the same dtype. The row-wise kernel supports BF16 or FP32 with hidden
+size up to 4096. On Ascend A3, BF16 and FP16 inputs with up to 16 streams
+automatically use the tiled kernel, which also handles wider inputs.
+Unsupported inputs raise an error.
+
+For four streams of width 2560, A3 processes four rows and 512 columns per
+forward tile. The backward kernel processes two rows at a time and writes
+the gate gradients directly. If the hidden dimension spans several backward
+tiles, a separate reduction sums FP32 partials. Both paths round products
+before addition and avoid materializing the expanded update.
 
 ## Qwen4-Exp QSA indexer
 
