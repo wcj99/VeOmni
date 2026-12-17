@@ -376,3 +376,11 @@ configuration defaults are unchanged. Requires `triton-ascend`, NPU tensors,
 a last dimension from 1 to 4096, and FP16/BF16/FP32 inputs with same-dtype or
 FP32 weights. Unsupported inputs fail explicitly. See
 `docs/usage/gdn_gated_rmsnorm_triton.md` for usage and verification.
+
+### Qwen4-Exp gated residual mixing
+
+`qhc/standard` registers `eager`, `triton`, `triton_tuned` and `ascendc`.
+The two Triton implementations share grouped offset RMSNorm, native GEMMs
+and first-order autograd. Each invocation saves its launch policy for
+backward. Plan caches and buffer retries are local to the selected policy.
+See [QHC selection](../../docs/usage/ops.md#qwen4-exp-gated-residual-mixing).

@@ -127,3 +127,16 @@ On a host with at least two CUDA or NPU devices, the test uses VLM dummy data,
 `ple_size=2`, `ep_size=2`, and `ulysses_size=2` to cover FSDP2 streaming load
 and a fused-MoE forward/backward training smoke with finite loss and gradient
 norm. It does not load the released 95 GiB PLE table.
+
+## Gated residual mixing on Ascend
+
+`model.ops_implementation.qhc_implementation` selects the input mixer for
+attention, the MLP and the final stream reduction. `eager` preserves the
+original module calls. The Triton implementations fuse grouped normalization
+and gating around native GEMMs, preserving parameter names and checkpoint
+shapes. `triton` keeps the original padded tiles and `triton_tuned` selects
+the optimized BF16/FP32 policy. `ascendc` requires the optional CANN QHC operator.
+
+See [configuration and requirements](../../../../docs/usage/ops.md#qwen4-exp-gated-residual-mixing).
+The QHC implementation is adapted from [MindSpeed-MM !3372](https://gitcode.com/Ascend/MindSpeed-MM/pull/3372),
+commit `ae0baa568494c24281ae3204efe06c54d4f079ed`.

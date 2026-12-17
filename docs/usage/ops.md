@@ -21,12 +21,32 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 | Gated delta rule | `chunk_gated_delta_rule_implementation` | `eager`, `fla`, `flash_qla`, `triton`, `fla_npu` | `fla` (GPU) |
 | Kimi K3 KDA / SituGLU | `chunk_kda_implementation`, `situ_and_mul_implementation` | `eager`, `ascendc` / `fla` / `triton` | `ascendc` / `triton` (NPU), `eager` (GPU) |
 | DeepSeek-V4 DSA & mHC | `dsa_indexer_implementation`, `dsa_attention_implementation`, `mhc_implementation` | `eager`, `cudnn`, `flashmla_cudnn`, `tilelang`, `triton`, `cann` | `eager` |
+| Qwen4-Exp QHC | `qhc_implementation` | `eager`, `triton`, `triton_tuned`, `ascendc` | `eager` |
 | Qwen4-Exp QSA attention | `qsa_attention_implementation` | `eager`, `tilelang`, `torch_npu` | `eager` |
 | Qwen4-Exp QSA indexer | `qsa_indexer_implementation` | `eager`, `cann` (Ascend NPU) | `eager` |
 | MiniMax sparse attn | `minimax_sparse_attention_implementation` | `eager`, `torch_npu` | `torch_npu` (NPU), `eager` (other) |
 | DiffusionGemma dLLM attn | `dllm_hole_attention_implementation`, `wide_varlen_attention_implementation` | `eager`, `triton` | `eager` |
 
 > **Non-EP `fused_triton` weighted gather**: On NVIDIA CUDA, non-EP `fused_triton` (plus `swiglu_oai`, `qat`, `moe_experts_lora` `fused_triton`, and `gpt_oss` `fused_quack`) fuses post-FC2 routing-weight scaling into the top-k gather/scatter kernels. ROCm and MLU retain the unfused `moe_gather`/`moe_scatter` fallback (no non-NVIDIA Triton CI coverage). Direct callers of these MoE entry points must pass `routing_weights` as a 2-D `[B*S, topk]` tensor matching `selected_experts.shape` rather than a flat 1-D tensor.
+
+## Qwen4-Exp gated residual mixing
+
+Select one implementation with `model.ops_implementation.qhc_implementation`.
+The default `eager` keeps the original module calls, including adapters.
+Fused paths require plain bias-free linear projections and matching input
+and weight dtypes. They support first-order gradients.
+
+| Value | Ascend execution |
+|---|---|
+| `triton` | Original power-of-two tiles for FP16, BF16 and FP32 |
+| `triton_tuned` | Exact-width normalization and split post-processing where possible, for BF16 and FP32 |
+| `ascendc` | Optional CANN QHC operator with matching ACLNN and `cann_ops_transformer` packages |
+
+For BF16 training, use `--model.ops_implementation.qhc_implementation triton_tuned`
+to enable both fusion and tuned tiling. Width 2560 uses five 512-column post
+tiles. The tuned planner retries recognized unified buffer overflows with
+smaller tiles and caches the resulting limit. Other errors propagate.
+Different reduction orders can change floating-point rounding.
 
 ## Qwen4-Exp QSA mask on Ascend
 

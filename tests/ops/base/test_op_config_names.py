@@ -44,6 +44,7 @@ _FIELD_TO_OP = {
     "kv_round_implementation": "kv_round",
     "mhc_implementation": "mhc",
     "moe_implementation": "moe_experts",
+    "qhc_implementation": "qhc",
     "qsa_attention_implementation": "qsa_attention",
     "qsa_indexer_implementation": "qsa_indexer",
     "rms_norm_gated_implementation": "rms_norm_gated",

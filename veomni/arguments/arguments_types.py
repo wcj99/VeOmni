@@ -1821,6 +1821,14 @@ class OpsImplementationConfig:
             "help": "MiniMax sparse language attention. Defaults to NPU fusion on Ascend and PyTorch elsewhere."
         },
     )
+    qhc_implementation: Literal["eager", "triton", "triton_tuned", "ascendc"] = field(
+        default="eager",
+        metadata={
+            "help": "Qwen4-Exp gated residual mixing. 'eager' preserves module calls. "
+            "'triton' uses padded Ascend tiles, 'triton_tuned' uses exact-width tiles and split post-processing, "
+            "and 'ascendc' requires the optional CANN QHC operator."
+        },
+    )
     qsa_attention_implementation: Optional[Literal["eager", "tilelang", "torch_npu"]] | OpsSelection = field(
         default="eager",
         metadata={
@@ -2108,6 +2116,9 @@ class OpsImplementationConfig:
                         seen.append(candidate)
                 return seen
             return [value]
+
+        if self.qhc_implementation not in ("eager", "triton", "triton_tuned", "ascendc"):
+            raise ValueError("qhc_implementation must be 'eager', 'triton', 'triton_tuned', or 'ascendc'.")
 
         qsa = self.qsa_attention_implementation
         if isinstance(qsa, OpsSelection):
