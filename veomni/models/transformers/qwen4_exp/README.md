@@ -13,7 +13,9 @@ Supported in this correctness stage:
   gathered for the global placeholder scatter.
 - CP-style QSA selection plus main-attention KV all-gather. The indexer uses
   local block pooling, compressed-row all-gather, and local queries. Block
-  top-k is `qsa_indexer` (`qsa_indexer_implementation`, eager). It returns
+  selection uses `qsa_indexer_implementation` (default `eager`, optional `cann`
+  for Ascend LightningIndexerV2 with `cann_ops_transformer`). Both paths reuse
+  the same packed layout across layers and recomputation. The indexer returns
   local `[B, S_local, K]` compact global token indices; `Qwen4ExpTextAttention`
   keeps `query_states` local (`[B, H_q, S_local, D]`) with all query heads intact
   and all-gathers only `key_states` and `value_states` (`[B, H_kv, S_global, D]`).

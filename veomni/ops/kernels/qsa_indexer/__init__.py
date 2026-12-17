@@ -15,12 +15,15 @@
 
 """Qwen4-Exp query-sparse block indexer.
 
-``qsa_indexer`` takes already-projected ReLU block scores and a visibility
-mask, and returns the compact top-k block ids. Projections, RoPE, packed
-metadata, and the compressed-row gather stay in the model.
+``standard`` selects from precomputed scores. ``compressed`` takes queries
+and gathered keys and returns global token indices for the selected full
+blocks. The model owns packed metadata, communication, and partial tails.
 """
 
+from ...platform import NpuKernelRequirement
 from ...registry import register_op
+from .compressed import cann as compressed_cann
+from .compressed import eager as compressed_eager
 from .standard import eager as qsa_indexer_eager
 
 
@@ -30,4 +33,22 @@ register_op(
     "eager",
     description="PyTorch QSA block top-k with a finite visibility mask",
     wrapper=qsa_indexer_eager.wrapper,
+)
+
+register_op(
+    "qsa_indexer",
+    "compressed",
+    "eager",
+    description="PyTorch chunked QSA scoring and finite-mask block selection",
+    wrapper=compressed_eager.wrapper,
+)
+
+register_op(
+    "qsa_indexer",
+    "compressed",
+    "cann",
+    description="CANN LightningIndexerV2 causal QSA block selection",
+    wrapper=compressed_cann.wrapper,
+    requirement=NpuKernelRequirement(),
+    requires=("cann_ops_transformer",),
 )
