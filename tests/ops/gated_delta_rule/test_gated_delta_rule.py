@@ -341,11 +341,37 @@ def test_causal_conv1d_fla_matches_eager(device):
     assert torch.allclose(b_e.grad, b_o.grad, atol=GDN_FUSED_GRAD_ATOL, rtol=GDN_FUSED_GRAD_RTOL)
 
 
+def test_causal_conv1d_host_indices_reuse_only_matching_layouts():
+    from veomni.ops.kernels.gated_delta_rule.causal_conv1d.standard.triton import _host_varlen_metadata
+
+    cpu = torch.device("cpu")
+    with torch.inference_mode():
+        cu, indices = _host_varlen_metadata(cpu, torch.int32, (33, 1, 32), 32)
+    assert cu is None and not indices.is_inference()
+    assert indices.tolist() == [[0, 0], [0, 1], [1, 0], [2, 0]]
+    assert _host_varlen_metadata(cpu, torch.int32, (33, 1, 32), 32)[1] is indices
+    assert _host_varlen_metadata(cpu, torch.int32, (1, 33, 32), 32)[1].tolist() == [[0, 0], [1, 0], [1, 1], [2, 0]]
+    assert _host_varlen_metadata(cpu, torch.int32, (33, 1, 32), 16)[1].shape == (6, 2)
+    cu, indices64 = _host_varlen_metadata(cpu, torch.int64, (33, 1, 32), 32, (0, 33, 34, 66))
+    assert cu.tolist() == [0, 33, 34, 66]
+    assert indices64.dtype == cu.dtype == torch.int64
+
+
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="causal_conv1d npu needs torch_npu")
 @pytest.mark.parametrize("dim", (256, 640))
-@pytest.mark.parametrize("packed", (False, True))
-def test_causal_conv1d_npu_matches_eager_forward_and_backward(dim, packed):
+@pytest.mark.parametrize("layout", ("dense", "device_only", "host_lengths"))
+def test_causal_conv1d_npu_matches_eager_forward_and_backward(dim, layout, monkeypatch):
     _require_npu_gdr_dependencies()
+    packed = layout != "dense"
+    lengths = (61, 67) if layout == "host_lengths" else None
+    if lengths is not None:
+        from veomni.ops.kernels.gated_delta_rule.vendor.triton import convolution
+
+        def unexpected_prepare(*args, **kwargs):
+            pytest.fail("Packed host lengths must bypass device index preparation in forward and backward")
+
+        monkeypatch.setattr(convolution, "prepare_chunk_indices", unexpected_prepare)
+
     eager = resolve_op("causal_conv1d", "standard", "eager").wrapper
     other = resolve_op("causal_conv1d", "standard", "triton").wrapper
     torch.manual_seed(13)
@@ -366,7 +392,7 @@ def test_causal_conv1d_npu_matches_eager_forward_and_backward(dim, packed):
         out_e = torch.cat([eager(chunk, w_e, b_e, activation="silu") for chunk in x_e.split((61, 67), dim=1)], dim=1)
     else:
         out_e = eager(x_e, w_e, b_e, activation="silu")
-    out_o = other(x_o, w_o, b_o, cu_seqlens=cu, activation="silu")
+    out_o = other(x_o, w_o, b_o, cu_seqlens=cu, activation="silu", packed_seq_lens=lengths)
     torch.testing.assert_close(out_o.float().cpu(), out_e.float(), atol=GDN_NPU_ATOL, rtol=GDN_NPU_RTOL)
 
     grad_output = torch.randn_like(out_o)
