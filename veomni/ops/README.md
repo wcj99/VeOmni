@@ -95,7 +95,10 @@ atomic scatter, at the cost of sorting and a partial-gradient workspace.
 `torch_npu` prunes each query chunk's `[lo, hi)` KV interval (128-token
 aligned), builds a local boolean mask via `int8` scatter, and calls
 `torch_npu.npu_fusion_attention` / `npu_fusion_attention_grad` without forward
-replay.
+replay. The optional `use_triton_mask` row kwarg fuses slot preparation for
+contiguous rows on Ascend and reinterprets contiguous 0/1 bytes as booleans.
+It overrides `VEOMNI_QSA_TRITON_MASK` per handle. See the
+[QSA mask configuration](../../docs/usage/ops.md#qwen4-exp-qsa-mask-on-ascend).
 
 The `compressed` variant of `qsa_indexer` selects complete blocks from queries
 and gathered compressed keys. The model supplies the packed layout, handles
