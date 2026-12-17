@@ -356,6 +356,14 @@ requirement, and optional-package requirements. When adding model-specific
 argument policy, test it in `tests/models` rather than duplicating it in
 the raw-kernel suite.
 
+### Qwen4-Exp residual injection
+
+`hc_inject/standard` provides an eager reference and an opt-in Ascend Triton
+implementation. The fused forward writes the updated residual directly.
+Backward reuses the upstream residual gradient and computes the requested
+hidden and gate gradients together without cross-program atomics.
+See [HC injection selection](../../docs/usage/ops.md#qwen4-exp-residual-injection).
+
 ### GDN projection exchange
 
 Qwen4-Exp, Qwen3.5 and Qwen3.5-MoE automatically coalesce same-dtype Q/K/V,

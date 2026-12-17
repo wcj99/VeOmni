@@ -2009,6 +2009,7 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
         # CODEPATH: @ArthurZucker fix flagging for no reason here
         ple_layer_index = config.ple_layer_ids.index(layer_idx + 1) if layer_idx + 1 in config.ple_layer_ids else None
         self.ple = Qwen4ExpTextPLELayer(config, layer_idx, ple_layer_index) if ple_layer_index is not None else None
+        self.veomni_hc_inject = VeomniOp("hc_inject", "standard", config.ops_config.hc_inject_implementation)
         self.attn_hyper_connection = Qwen4ExpTextGatedResidual(config)
         self.mlp_hyper_connection = Qwen4ExpTextGatedResidual(config)
 
@@ -2078,14 +2079,12 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
                 **kwargs,
             )
 
-        injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-        hidden_states = hyper_input + injection.flatten(-2)
+        hidden_states = self.veomni_hc_inject(hyper_input, hidden_states, injection_weights)
 
         hidden_states, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states)
         hidden_states = self.mlp(hidden_states)
 
-        injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-        hidden_states = hyper_input + injection.flatten(-2)
+        hidden_states = self.veomni_hc_inject(hyper_input, hidden_states, injection_weights)
         return hidden_states
 
 
