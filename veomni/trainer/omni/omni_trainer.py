@@ -75,6 +75,7 @@ from ...models.seed_omni.omni_module_runtime import OmniModuleRuntime
 from ...models.seed_omni.processing_omni import OmniProcessor
 from ...models.seed_omni.utils.offline_cache import SeedOmniOfflineCacheWriter
 from ...ops.batch_invariant import set_batch_invariant_mode
+from ...ops.kernels.moe_experts.standard.megamoe import close_megamoe_executors
 from ...utils import helper, logging
 from ...utils.device import (
     get_device_type,
@@ -267,6 +268,7 @@ class OmniTrainer:
             return
 
         synchronize()
+        close_megamoe_executors()
         dist.destroy_process_group()
         clear_parallel_state()
 

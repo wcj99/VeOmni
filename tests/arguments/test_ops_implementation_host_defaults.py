@@ -150,6 +150,7 @@ def test_explicit_eager_is_kept_on_npu(field_name: str, monkeypatch: pytest.Monk
         ("rotary_pos_emb_vision_implementation", "torch_npu"),
         ("moe_implementation", "fused_npu"),
         ("cross_entropy_loss_implementation", "chunk_loss"),
+        ("moe_implementation", "megamoe"),
         ("minimax_sparse_attention_implementation", "torch_npu"),
     ],
 )
@@ -183,6 +184,7 @@ def test_explicit_gpu_default_raises_on_npu(field_name: str, value: str, monkeyp
         ("rms_norm_implementation", "torch_npu"),
         ("rotary_pos_emb_implementation", "torch_npu"),
         ("rotary_pos_emb_vision_implementation", "torch_npu"),
+        ("moe_implementation", "megamoe"),
         ("minimax_sparse_attention_implementation", "torch_npu"),
     ],
 )
@@ -190,6 +192,15 @@ def test_explicit_npu_value_raises_off_npu(field_name: str, value: str, monkeypa
     _set_host(monkeypatch, "gpu")
     with pytest.raises(ValueError, match=f"{field_name}={value!r} requires Ascend NPU"):
         OpsImplementationConfig(**{field_name: value})
+
+
+def test_megamoe_requires_optional_package(monkeypatch: pytest.MonkeyPatch):
+    """An explicit request must fail instead of silently using the default backend."""
+    _set_host(monkeypatch, "npu")
+    monkeypatch.setattr(registry_mod, "is_package_available", lambda name: name != "hyper_multicore")
+    with pytest.raises(RuntimeError, match="hyper_multicore"):
+        VeomniOp("moe_experts", "standard", "megamoe")
+    assert VeomniOp("moe_experts", "standard").impl == "fused_npu"
 
 
 def test_explicit_gpu_value_is_kept_on_mlu(monkeypatch: pytest.MonkeyPatch):
