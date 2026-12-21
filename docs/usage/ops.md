@@ -34,20 +34,33 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 
 Select one implementation with `model.ops_implementation.qhc_implementation`.
 The default `eager` keeps the original module calls, including adapters.
-Fused paths require plain bias-free linear projections and matching input
-and weight dtypes. They support first-order gradients.
+Fused paths require plain bias-free linear projections with the same
+dtype as the input. They support first-order gradients.
 
 | Value | Ascend execution |
 |---|---|
 | `triton` | Original power-of-two tiles for FP16, BF16 and FP32 |
 | `triton_tuned` | Exact-width normalization and split post-processing where possible, for BF16 and FP32 |
-| `ascendc` | Optional CANN QHC operator with matching ACLNN and `cann_ops_transformer` packages |
+| `ascendc` | Fused CANN TextGatedResidual and TextGatedResidualGrad for BF16 and FP16 |
 
 For BF16 training, use `--model.ops_implementation.qhc_implementation triton_tuned`
 to enable both fusion and tuned tiling. Width 2560 uses five 512-column post
 tiles. The tuned planner retries recognized unified buffer overflows with
 smaller tiles and caches the resulting limit. Other errors propagate.
 Different reduction orders can change floating-point rounding.
+
+To use the AscendC pair, load the matching CANN environment before launching
+training and pass `--model.ops_implementation.qhc_implementation ascendc`.
+The registry looks for `cann_ops_transformer.ops.mhc.text_gated_residual`
+first, then the corresponding `cann_ops_transformer_custom` module. Both
+require matching forward and gradient ACLNN kernels. A toolkit with only
+the older `ops.attention` API cannot run this backend.
+
+Pass the raw normalization weight in the input dtype or FP32. The adapter
+converts it to FP32 and CANN applies the unit offset. The final mixer
+omits the gate projection. Residual injection after each sublayer still
+uses `hc_inject_implementation` independently. Unsupported installations
+raise an error. Select `triton_tuned` or `eager` explicitly to use another path.
 
 ## Qwen4-Exp QSA mask on Ascend
 

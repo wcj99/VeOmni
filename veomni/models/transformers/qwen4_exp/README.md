@@ -142,7 +142,9 @@ attention, the MLP and the final stream reduction. `eager` preserves the
 original module calls. The Triton implementations fuse grouped normalization
 and gating around native GEMMs, preserving parameter names and checkpoint
 shapes. `triton` keeps the original padded tiles and `triton_tuned` selects
-the optimized BF16/FP32 policy. `ascendc` requires the optional CANN QHC operator.
+the optimized BF16/FP32 policy. `ascendc` uses CANN's fused QHC forward and
+backward as in [MindSpeed-MM !3488](https://gitcode.com/Ascend/MindSpeed-MM/commit/6edd472e5d35b4d196f3ff8f44a731e26f03a462).
+The CANN extension handles training caches and skips them under `torch.no_grad()`.
 
 See [configuration and requirements](../../../../docs/usage/ops.md#qwen4-exp-gated-residual-mixing).
 The QHC implementation is adapted from [MindSpeed-MM !3372](https://gitcode.com/Ascend/MindSpeed-MM/pull/3372),

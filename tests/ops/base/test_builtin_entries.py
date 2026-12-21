@@ -28,10 +28,17 @@ from veomni.ops.platform import (
     RocmGpuPlatform,
     XpuKernelRequirement,
 )
+from veomni.utils.import_utils import is_package_available
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
+
+_QHC_BUILTIN = "cann_ops_transformer.ops.mhc.text_gated_residual"
+_QHC_CUSTOM = "cann_ops_transformer_custom.ops.mhc.text_gated_residual"
+_QHC_DEP = (
+    _QHC_CUSTOM if is_package_available(_QHC_CUSTOM) and not is_package_available(_QHC_BUILTIN) else _QHC_BUILTIN
+)
 
 _ANY = None
 _GPU = ("gpu", (("nvidia", None, None), ("rocm", None, None)))
@@ -195,7 +202,7 @@ _BUILTIN_ENTRIES = (
     ("qhc", "standard", "eager", "any", _ANY, ()),
     ("qhc", "standard", "triton", "npu", _NPU, ("triton",)),
     ("qhc", "standard", "triton_tuned", "npu", _NPU, ("triton",)),
-    ("qhc", "standard", "ascendc", "npu", _NPU, ("cann_ops_transformer",)),
+    ("qhc", "standard", "ascendc", "npu", _NPU, (_QHC_DEP,)),
     ("qsa_attention", "standard", "eager", "any", _ANY, ()),
     ("qsa_attention", "standard", "tilelang", "cuda", _GPU_NVIDIA, ("tilelang",)),
     ("qsa_attention", "standard", "torch_npu", "npu", _NPU, ()),
