@@ -56,6 +56,7 @@ optional_roots = {
     "flash_mla",
     "flash_qla",
     "fused_layer_norm_cuda",
+    "hyper_multicore",
     "liger_kernel",
     "magi_attention",
     "quack",

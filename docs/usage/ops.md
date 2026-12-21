@@ -12,7 +12,7 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 | Vision RoPE | `rotary_pos_emb_vision_implementation` | `eager`, `liger_kernel`, `torch_npu` | `liger_kernel` (GPU/MLU), `torch_npu` (NPU), `eager` (fallback) |
 | Gated MLP | `gated_mlp_implementation` | `eager`, `liger_kernel`, `qat`, `torchao`, `deepgemm` | `liger_kernel` (GPU/MLU), `eager` (NPU). Call kwargs (not config): `activation=...`, optional `swiglu_limit=...`, and `clamp_dtype="fp32"\|"input"` (`standard` only; DeepSeek-V4 keeps `fp32`, GLM-5 passes `input`; `qat`/`torchao` default to `input` and honor explicit `fp32`; `deepgemm` always clamps in model dtype and refuses `clamp_dtype!="input"` when `swiglu_limit` is set) |
 | Dense projection | `linear_implementation` | `eager`, `qat`, `torchao`, `deepgemm` | `eager` |
-| MoE experts | `moe_implementation` | `eager`, `fused_triton`, `fused_quack`, `qat`, `deepgemm`, `fused_npu`, `fused_mlu` | `fused_triton` (GPU), `fused_npu` (NPU), `fused_mlu` (MLU) |
+| MoE experts | `moe_implementation` | `eager`, `fused_triton`, `fused_quack`, `qat`, `deepgemm`, `fused_npu`, `megamoe`, `fused_mlu` | `fused_triton` (GPU), `fused_npu` (NPU), `fused_mlu` (MLU) |
 | Cross-entropy loss | `cross_entropy_loss_implementation` | `eager`, `liger_kernel`, `chunk_loss` | `liger_kernel` (GPU/MLU), `chunk_loss` (NPU) |
 | Load-balancing loss | `load_balancing_loss_implementation` | `eager`, `triton` | `triton` (GPU), `eager` (NPU) |
 | KV / indexer round | `kv_round_implementation` | `none`, `eager`, `triton` | `none` |
@@ -131,6 +131,36 @@ This setting is independent of the DSA indexer and attention implementations.
   ```
 - **DeepGEMM FP8 MoE**: opt in with `moe_implementation: deepgemm` on NVIDIA SM90/SM100 (requires CUDA, SiLU activation, and one GPU per process; optional `fsdp_config.low_precision_all_gather: [fp8]` requires FSDP2, BF16 mixed precision, no CPU offload, and is incompatible with `torch.compile`).
 - **Low-precision (`torchao`)**: install `--extra float8` and see [Low-Precision Training](low_precision_training.md). Note that optional extras (`float8`, `magi`) are excluded from default CI.
+
+## HyperMulticore MegaMoE on Ascend
+
+For standard BF16 SwiGLU experts on Ascend A3, select the optional backend
+with this configuration fragment. The default NPU backend remains `fused_npu`.
+
+```yaml
+model:
+  ops_implementation:
+    moe_implementation: megamoe
+  accelerator:
+    ep_size: 2
+```
+
+Install a [HyperMulticore wheel](https://github.com/mindspore-ai/hyper-multicore/blob/master/docs/build.md)
+matching Python, Torch, torch-npu and the target SoC. This backend requires
+`MegaMoeExperts` with per-call `expert_weights` and `MegaMoeNumericsOptions`.
+After activating CANN, run `source "$(command -v hyper_multicore_set_env.bash)"`
+before starting Python on each host. Use a CANN installation whose `lib64`
+directory meets SHMEM's ownership and permission requirements.
+
+EP size must exceed one and divide the global expert count. Each token needs
+distinct global expert IDs. The backend consumes the router's original choices,
+weights outputs after FC2 and owns dispatch and combine. It accepts unclipped
+SiLU and EP-local BF16 weights in [expert, out, in] order. Merged gate/up
+weights avoid a concatenation. FSDP2 retains parameter ownership. Compatible
+serial layers reuse one executor per EP group and geometry. Custom training
+loops should call `close_megamoe_executors()` from
+`veomni.ops.kernels.moe_experts.standard.megamoe` on every rank after the last
+backward and before process group teardown. The built-in trainers do this.
 
 ## Attention Adapter Contract
 

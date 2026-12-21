@@ -62,6 +62,7 @@ from ..distributed.parallel_state import (
 from ..distributed.torch_compile import mark_compile_step_begin
 from ..models.model_runtime import VeOmniModelRuntime
 from ..ops.batch_invariant import set_batch_invariant_mode
+from ..ops.kernels.moe_experts.standard.megamoe import close_megamoe_executors
 from ..utils import helper, logging
 from ..utils.device import (
     get_device_type,
@@ -406,6 +407,7 @@ class BaseTrainer(Stateful, ABC):
             return
 
         synchronize()
+        close_megamoe_executors()
         dist.destroy_process_group()
         clear_parallel_state()
 
