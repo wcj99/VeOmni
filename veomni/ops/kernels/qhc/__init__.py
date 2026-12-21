@@ -9,9 +9,10 @@ import torch.nn.functional as F
 
 from ...platform import NpuKernelRequirement
 from ...registry import register_op
+from .ascendc import ASCENDC_MODULE, qhc_ascendc
 
 
-def _validate(x, norm_weight, down_weight, up_weight, injection_weight, groups, hidden_size):
+def _validate(x, norm_weight, down_weight, up_weight, injection_weight, groups, hidden_size, *, allow_fp32_norm=False):
     if groups <= 0 or hidden_size <= 0 or x.ndim < 2 or x.shape[-1] != groups * hidden_size:
         raise ValueError("QHC requires rank >= 2 and last dimension groups * hidden_size")
     width = groups * hidden_size
@@ -21,7 +22,11 @@ def _validate(x, norm_weight, down_weight, up_weight, injection_weight, groups, 
         raise ValueError("Invalid QHC up-projection shape")
     if injection_weight is not None and injection_weight.shape != (groups, width):
         raise ValueError("Invalid QHC injection-projection shape")
-    for weight in (norm_weight, down_weight, up_weight, injection_weight):
+    if norm_weight.device != x.device or (
+        norm_weight.dtype != x.dtype and not (allow_fp32_norm and norm_weight.dtype == torch.float32)
+    ):
+        raise ValueError("QHC norm weight must match the input device and dtype, except for FP32 gamma on AscendC")
+    for weight in (down_weight, up_weight, injection_weight):
         if weight is not None and (weight.device != x.device or weight.dtype != x.dtype):
             raise ValueError("QHC inputs and weights must have the same device and dtype")
 
@@ -97,28 +102,12 @@ def triton_tuned_wrapper(x, norm_weight, down_weight, up_weight, injection_weigh
 
 
 def ascendc_wrapper(x, norm_weight, down_weight, up_weight, injection_weight=None, *, groups, hidden_size, eps):
-    """Run the optional CANN QHC forward with explicit first-order backward."""
-    _validate(x, norm_weight, down_weight, up_weight, injection_weight, groups, hidden_size)
+    """Use the CANN fused QHC forward and first-order backward kernels."""
+    _validate(x, norm_weight, down_weight, up_weight, injection_weight, groups, hidden_size, allow_fp32_norm=True)
     if torch.is_autocast_enabled(x.device.type) and x.dtype != torch.get_autocast_dtype(x.device.type):
         raise ValueError("Fused QHC requires inputs/weights already in the autocast target dtype; use eager otherwise")
 
-    try:
-        from cann_ops_transformer.ops.attention.text_gated_residual import text_gated_residual  # noqa: F401
-    except ImportError as exc:
-        raise RuntimeError(
-            "QHC ascendc requires cann_ops_transformer text_gated_residual and matching ACLNN package"
-        ) from exc
-    from .ascendc import qhc_ascendc
-
-    return qhc_ascendc(
-        x.contiguous(),
-        down_weight.contiguous(),
-        up_weight.contiguous(),
-        None if injection_weight is None else injection_weight.contiguous(),
-        norm_weight.contiguous(),
-        groups,
-        eps,
-    )
+    return qhc_ascendc(x, down_weight, up_weight, w_gate=injection_weight, gamma=norm_weight, channels=groups, eps=eps)
 
 
 register_op("qhc", "standard", "eager", wrapper=eager, description="PyTorch grouped gated residual")
@@ -146,6 +135,6 @@ register_op(
     "ascendc",
     wrapper=ascendc_wrapper,
     requirement=NpuKernelRequirement(),
-    requires=("cann_ops_transformer",),
-    description="CANN fused QHC forward",
+    requires=(ASCENDC_MODULE,),
+    description="CANN fused QHC forward and backward",
 )

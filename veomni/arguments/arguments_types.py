@@ -1833,7 +1833,7 @@ class OpsImplementationConfig:
         metadata={
             "help": "Qwen4-Exp gated residual mixing. 'eager' preserves module calls. "
             "'triton' uses padded Ascend tiles, 'triton_tuned' uses exact-width tiles and split post-processing, "
-            "and 'ascendc' requires the optional CANN QHC operator."
+            "and 'ascendc' uses CANN TextGatedResidual and TextGatedResidualGrad for BF16/FP16."
         },
     )
     qsa_attention_implementation: Optional[Literal["eager", "tilelang", "torch_npu"]] | OpsSelection = field(

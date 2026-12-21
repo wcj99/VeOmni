@@ -11,7 +11,6 @@ from torch.utils.checkpoint import checkpoint
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.ops import VeomniOp
 from veomni.ops.kernels.qhc import eager
-from veomni.ops.kernels.qhc.ascendc import backward_from_cache
 from veomni.utils.device import IS_NPU_AVAILABLE
 
 
@@ -98,31 +97,6 @@ def test_model_wiring_and_checkpoint_keys(combine):
     config.ops_config.qhc_implementation = "invalid"
     with pytest.raises((ValueError, KeyError, RuntimeError)):
         Qwen4ExpTextGatedResidual(config, use_combine=combine)
-
-
-@pytest.mark.parametrize("combine", [False, True])
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_ascendc_backward_math(combine):
-    x, gamma, wd, wu, wg = inputs(combine=combine)
-    grouped = x.reshape(2, 3, 2, 13)
-    inv = torch.rsqrt(grouped.square().mean(-1) + 1e-6)
-    xn = (grouped * inv.unsqueeze(-1)).flatten(-2) * (1 + gamma)
-    down = F.linear(xn, wd) / 2
-    up = F.linear(F.silu(down), wu)
-    outputs = reference(x, gamma, wd, wu, wg, 2, 13)
-    gm = torch.randn_like(outputs[0])
-    gi = torch.randn_like(outputs[1]) if combine else None
-    cache = {"inv_rms": inv, "down_pre_act": down, "up_pre_act": up}
-    if combine:
-        cache["inject_optional"] = outputs[1]
-    grads = backward_from_cache(x, wd, wu, wg, gamma, 2, gm, gi, cache)
-    operands = [x, wd, wu] + ([wg] if combine else []) + [gamma]
-    loss = (outputs[0] * gm).sum()
-    if combine:
-        loss = loss + (outputs[1] * gi).sum()
-    expected = torch.autograd.grad(loss, operands)
-    for a, b in zip([g for g in grads if g is not None], expected):
-        torch.testing.assert_close(a, b, atol=2e-6, rtol=2e-5)
 
 
 @pytest.mark.parametrize("combine", [False, True])
