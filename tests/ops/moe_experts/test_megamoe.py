@@ -17,7 +17,7 @@ from veomni.utils.device import IS_NPU_AVAILABLE
 from veomni.utils.import_utils import is_package_available
 
 
-def _check_experts(merged, tokens):
+def _check_experts(merged, tokens, force_balance):
     rank = dist.get_rank()
     generator = torch.Generator().manual_seed(tokens)
     experts, hidden, intermediate = 4, 512, 128
@@ -39,15 +39,24 @@ def _check_experts(merged, tokens):
 
     def apply(states, weights, gate_up, down):
         gate, up = (empty, empty) if merged else gate_up.chunk(2, dim=1)
-        return op(states, weights, ids[rank], gate, up, down, gate_up if merged else empty, num_experts=experts)
+        if force_balance and not merged:
+            states = states.unsqueeze(0)
+        result = op(states, weights, ids[rank], gate, up, down, gate_up if merged else empty, num_experts=experts)
+        assert result.shape == states.shape
+        return result.reshape(tokens, hidden)
 
     out = checkpoint(apply, *inputs, use_reentrant=False) if merged else apply(*inputs)
     out.backward(dy[rank])
     ref_x, ref_probs, ref_w1, ref_w2 = [t.float().requires_grad_() for t in (x, probs, w1, w2)]
+    reference_ids = ids
+    if force_balance:
+        # Each source alternates the two local experts on both EP ranks. Exclude padding.
+        pattern = ids.new_tensor([[0, 2], [1, 3]])
+        reference_ids = pattern.repeat((tokens + 1) // 2, 1)[:tokens].expand_as(ids)
     reference = standard_ep_reference(
         ref_x.flatten(0, 1),
         ref_probs.flatten(0, 1),
-        ids.flatten(0, 1),
+        reference_ids.flatten(0, 1),
         *ref_w1.chunk(2, dim=1),
         ref_w2,
         num_experts=experts,
@@ -59,11 +68,11 @@ def _check_experts(merged, tokens):
         torch.testing.assert_close(tensor.grad.float(), grad, atol=5e-4, rtol=4e-2)
 
 
-def _megamoe_worker():
+def _megamoe_worker(force_balance):
     _init_parallel_state(dp_size=2, dp_shard_size=2, extra_parallel_sizes=(2,))
     try:
-        _check_experts(merged=True, tokens=128)
-        _check_experts(merged=False, tokens=73)
+        _check_experts(merged=True, tokens=128, force_balance=force_balance)
+        _check_experts(merged=False, tokens=73, force_balance=force_balance)
     finally:
         close_megamoe_executors()
         clear_parallel_state()
@@ -71,9 +80,14 @@ def _megamoe_worker():
 
 @pytest.mark.launch_plan(provider=from_parameter("world_size"))
 @pytest.mark.parametrize("world_size", [2])
+@pytest.mark.parametrize("force_balance", [False, True])
 @pytest.mark.skipif(
     not IS_NPU_AVAILABLE or not is_package_available("hyper_multicore"), reason="requires Ascend MegaMoE"
 )
-def test_megamoe_ep(world_size):
+def test_megamoe_ep(world_size, force_balance, monkeypatch):
     """Check post-FC2 routing, all gradients and reuse with fresh weights and token counts."""
-    torchrun(_megamoe_worker, world_size)
+    if force_balance:
+        monkeypatch.setenv("VEOMNI_MOE_FORCE_BALANCE", "1")
+    else:
+        monkeypatch.delenv("VEOMNI_MOE_FORCE_BALANCE", raising=False)
+    torchrun(_megamoe_worker, world_size, force_balance)
