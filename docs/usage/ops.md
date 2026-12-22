@@ -153,14 +153,21 @@ before starting Python on each host. Use a CANN installation whose `lib64`
 directory meets SHMEM's ownership and permission requirements.
 
 EP size must exceed one and divide the global expert count. Each token needs
-distinct global expert IDs. The backend consumes the router's original choices,
-weights outputs after FC2 and owns dispatch and combine. It accepts unclipped
+distinct global expert IDs. By default, MegaMoE uses the router's expert choices.
+It weights outputs after FC2 and owns dispatch and combine. It accepts unclipped
 SiLU and EP-local BF16 weights in [expert, out, in] order. Merged gate/up
 weights avoid a concatenation. FSDP2 retains parameter ownership. Compatible
 serial layers reuse one executor per EP group and geometry. Custom training
 loops should call `close_megamoe_executors()` from
 `veomni.ops.kernels.moe_experts.standard.megamoe` on every rank after the last
 backward and before process group teardown. The built-in trainers do this.
+
+For performance experiments only, set `VEOMNI_MOE_FORCE_BALANCE=1` on all
+ranks before launch. As with `fused_npu`, this replaces the router's expert IDs
+with an equal number of assignments per expert. It preserves the original top-k
+weights and their gradients, pads with zero-weight tokens if needed, and trims
+the output to its original shape. Leave the variable unset or set it to `0`
+for training and accuracy comparisons.
 
 ## Attention Adapter Contract
 

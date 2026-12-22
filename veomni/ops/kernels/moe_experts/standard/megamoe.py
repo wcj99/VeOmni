@@ -7,7 +7,9 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
+from .....distributed.moe.forced_balance import force_balanced_routing
 from .....distributed.parallel_state import get_parallel_state
+from .....utils.env import get_env
 from ..shared.activation import is_silu
 
 
@@ -61,6 +63,7 @@ def wrapper(
 
     Pass the current EP-local weights in [expert, out, in] order. HyperMulticore
     owns both collective directions and autograd, including the router gradient.
+    VEOMNI_MOE_FORCE_BALANCE=1 substitutes balanced expert IDs for benchmarks.
     """
     del assume_distinct_experts, block_size, dtype
     if not is_silu(activation) or swiglu_limit is not None:
@@ -90,12 +93,23 @@ def wrapper(
         intermediate_size,
     ):
         raise ValueError("megamoe expects EP-local gate/up and down weights in [expert, out, in] layout")
+    force_balance = get_env("VEOMNI_MOE_FORCE_BALANCE") == "1"
+    if force_balance:
+        original_shape = hidden_states.shape
+        original_tokens = routing_weights.shape[0]
+        hidden_states, routing_weights, selected_experts = force_balanced_routing(
+            hidden_states, routing_weights, selected_experts, num_experts, state.ep_size
+        )
+
     executor = _get_executor(
         state.ep_group, hidden_states.device, hidden_size, intermediate_size, num_experts, selected_experts.shape[1]
     )
-    return executor(
+    output = executor(
         hidden_states.contiguous(),
         selected_experts.contiguous(),
         routing_weights.to(hidden_states.dtype).contiguous(),
         expert_weights=(gate_up.contiguous(), fc2_weight.contiguous()),
     )
+    if force_balance:
+        return output[:original_tokens].reshape(original_shape)
+    return output
