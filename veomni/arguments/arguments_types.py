@@ -1542,7 +1542,7 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
     "linear_implementation": frozenset(),
     "kv_round_implementation": frozenset({"none"}),
     "load_balancing_loss_implementation": frozenset(),
-    "cross_entropy_loss_implementation": frozenset({"chunk_loss"}),
+    "cross_entropy_loss_implementation": frozenset({"chunk_loss", "cce"}),
     "moe_implementation": frozenset({"fused_npu", "megamoe"}),
     "minimax_sparse_attention_implementation": frozenset({"torch_npu"}),
     "situ_and_mul_implementation": frozenset({"triton"}),
@@ -1696,6 +1696,7 @@ class OpsImplementationConfig:
             "requires VeOmni-patched modeling that passes hidden_states=/weights= to "
             "self.loss_function; unpatched HF models raise) | 'chunk_loss' (chunked "
             "F.linear+CE, hardware-agnostic) | 'eager' (PyTorch F.cross_entropy). "
+            "'cce' streams vocabulary tiles on Ascend for BF16 linear cross entropy. "
             "Unset: 'liger_kernel' on GPU/MLU, 'chunk_loss' on NPU."
         },
     )
