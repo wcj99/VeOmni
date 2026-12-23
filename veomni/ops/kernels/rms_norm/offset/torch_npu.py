@@ -18,7 +18,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import torch
 from torch import Tensor
+from torch.autograd.function import once_differentiable
 
 from ....registry import SavedState
 from ..group import apply_group_size_fallback_weighted
@@ -76,3 +78,42 @@ def backward(grad_output: Tensor, saved: SavedState) -> tuple[Tensor, Tensor]:
 
 
 forward, backward = apply_group_size_fallback_weighted(forward, backward, _eager.forward, _eager.backward)
+
+
+class _GroupedOffsetNorm(torch.autograd.Function):
+    """Store only the input and inverse RMS, not both full-size FP32 intermediates."""
+
+    @staticmethod
+    def forward(ctx, x, weight, eps, group_size):
+        """Normalize each group in FP32 and apply the per-channel offset scale before casting back."""
+        import torch_npu
+
+        grouped = x.float().unflatten(-1, (-1, group_size))
+        gamma = grouped.new_ones(group_size)
+        norm, rstd = torch_npu.npu_rms_norm(grouped, gamma, eps)
+        ctx.save_for_backward(x, weight, rstd)
+        ctx.group_size = group_size
+        return (norm.flatten(-2) * (1.0 + weight.float())).to(x.dtype)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        """Use saved inverse RMS values to return input and offset gradients in their original dtypes."""
+        import torch_npu
+
+        x, weight, rstd = ctx.saved_tensors
+        shape = (-1, ctx.group_size)
+        grouped = x.float().unflatten(-1, shape)
+        dy = grad.float()
+        normalized = (grouped * rstd.reshape(*grouped.shape[:-1], 1)).flatten(-2)
+        dw = (dy * normalized).sum(tuple(range(dy.ndim - 1))).to(weight.dtype)
+        del normalized
+        dy = dy * (1.0 + weight.float())
+        gamma = grouped.new_ones(ctx.group_size)
+        dx, _ = torch_npu.npu_rms_norm_backward(dy.unflatten(-1, shape).contiguous(), grouped, gamma, rstd)
+        return dx.reshape_as(x).to(x.dtype), dw, None, None
+
+
+def grouped_offset_norm(x, weight, eps, group_size):
+    """Normalize the final group axis in FP32 before applying the separate HC scales."""
+    return _GroupedOffsetNorm.apply(x, weight, eps, group_size)
