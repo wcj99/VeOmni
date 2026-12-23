@@ -395,6 +395,10 @@ class Qwen4ExpTextRMSNorm(nn.Module):
         return out.flatten(-2) if self.group_size is not None else out
 
     def forward(self, x):
+        if self.group_size is not None and x.device.type == "npu" and self.veomni_rms_norm.impl == "torch_npu":
+            from veomni.ops.kernels.rms_norm.offset.torch_npu import grouped_offset_norm
+
+            return grouped_offset_norm(x, self.weight, self.eps, self.group_size)
         return self.veomni_rms_norm(x, self.weight, eps=self.eps, group_size=self.group_size)
 
     def extra_repr(self):
@@ -1639,29 +1643,30 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
         first_weight = first_embedding.weight
         if hasattr(first_weight, "to_local"):
             first_weight = first_weight.to_local()
-        output = first_weight.new_zeros(
-            (shard_ids.numel(), first_weight.shape[1]),
-            dtype=output_dtype or first_weight.dtype,
+        dtype = output_dtype or first_weight.dtype
+        if shard_ids.numel() == 0:
+            return first_weight.new_zeros((0, first_weight.shape[1]), dtype=dtype)
+
+        # A shard ID is bounded by the checkpoint's partition count. Small IDs
+        # sort exactly in FP32 on Ascend, avoiding the integer AiCPU kernel.
+        keys = (
+            shard_ids.float() if shard_ids.device.type == "npu" and len(self.ngram_embedding) <= 2**24 else shard_ids
         )
-        # --- Patch.7: Sort once and take a single host sync for the per-shard
-        # split sizes. The previous ``torch.where(shard_ids == shard_idx)[0]``
-        # nonzero-synced the match count to the host once per shard per lookup,
-        # serialising the host against the device on the PLE hot path. ---
-        order = torch.argsort(shard_ids, stable=True)
-        shard_counts = torch.bincount(shard_ids, minlength=len(self.ngram_embedding)).tolist()
-        shard_start = 0
-        for embedding, shard_count in zip(self.ngram_embedding.values(), shard_counts, strict=True):
-            shard_end = shard_start + shard_count
-            if shard_end > shard_start:
-                positions = order[shard_start:shard_end]
-                weight = embedding.weight
-                if hasattr(weight, "to_local"):
-                    weight = weight.to_local()
-                values = nn.functional.embedding(row_ids[positions], weight).to(output.dtype)
-                output = output.index_copy(0, positions, values)
-            shard_start = shard_end
-        # --- Patch.7 ---
-        return output
+        order = torch.argsort(keys, stable=True)
+        counts = torch.bincount(shard_ids, minlength=len(self.ngram_embedding)).tolist()
+        grouped_rows = row_ids.index_select(0, order)
+        parts = []
+        for embedding, rows in zip(self.ngram_embedding.values(), grouped_rows.split(counts), strict=True):
+            if not rows.numel():
+                continue
+            weight = embedding.weight
+            if hasattr(weight, "to_local"):
+                weight = weight.to_local()
+            parts.append(nn.functional.embedding(rows, weight).to(dtype))
+        # Scatter the grouped results only once instead of copying a full
+        # output per shard and building an equally long chain in backward.
+        values = torch.cat(parts, dim=0)
+        return torch.empty_like(values).index_copy_(0, order, values)
 
     def _distributed_lookup(
         self,
@@ -1718,7 +1723,8 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
             routed_shard_ids = shard_ids
             routed_local_row_ids = local_row_ids
 
-        order = torch.argsort(destinations)
+        sort_keys = destinations.float() if destinations.device.type == "npu" and group_size <= 2**24 else destinations
+        order = torch.argsort(sort_keys)
         send_counts_tensor = torch.bincount(destinations, minlength=group_size).to(dtype=torch.int64)
         recv_counts_tensor = torch.empty_like(send_counts_tensor)
         dist.all_to_all_single(recv_counts_tensor, send_counts_tensor, group=group)
