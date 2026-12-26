@@ -207,8 +207,8 @@ def forward(hidden_states, head_weight, shift_labels, vt, ignore_index=-100):
     return loss, lse
 
 
-def backward(hidden, weight, labels, lse, vt, ignore_index):
-    """Rebuild vocabulary tiles to compute gradients for the hidden states and head weights."""
+def backward(hidden, weight, labels, lse, vt, ignore_index, *, dx_needed: bool, dw_needed: bool):
+    """Rebuild vocabulary tiles and compute only the requested hidden and weight gradients."""
     N, D = hidden.shape
     V = weight.shape[0]
     device = hidden.device
@@ -219,8 +219,8 @@ def backward(hidden, weight, labels, lse, vt, ignore_index):
     s_cube, s_vec = _get_streams(device)
     ev_start = create_event()
 
-    grad_e = torch.zeros(N, D, dtype=torch.float32, device=device)
-    grad_c = torch.empty(V, D, dtype=weight.dtype, device=device)
+    grad_e = torch.zeros(N, D, dtype=torch.float32, device=device) if dx_needed else None
+    grad_c = torch.empty(V, D, dtype=weight.dtype, device=device) if dw_needed else None
     slots = [torch.empty(N, vt, dtype=hidden.dtype, device=device) for _ in range(NSLOT)]
     ev_mm = [create_event() for _ in range(T)]
     ev_k = [create_event() for _ in range(T)]
@@ -276,17 +276,18 @@ def backward(hidden, weight, labels, lse, vt, ignore_index):
             )
             ev_k[i].record(s_vec)
 
-        # Cube stream: wait kernel(i) -> dC matmul -> dE addmm (grad_e ordered within the same stream)
+        # Record completion after the last requested gradient so the slot can be reused safely.
         with switch_to_specified_stream(s_cube):
             s_cube.wait_event(ev_k[i])
             tile = slots[i % NSLOT][:, : v1 - v0] if v1 - v0 < vt else slots[i % NSLOT]
-            # grad_c[v0:v1] is written exactly once per backward (each tile covers a
-            # distinct vocab range), so weight-dtype storage is safe and avoids the
-            # fp32 intermediate + trailing dtype cast.
-            torch.mm(tile.t(), hidden, out=grad_c[v0:v1])
-            torch.addmm(grad_e, tile, weight[v0:v1], out=grad_e)
+            if grad_c is not None:
+                # Tiles write disjoint vocabulary rows directly in the weight dtype.
+                torch.mm(tile.t(), hidden, out=grad_c[v0:v1])
+            if grad_e is not None:
+                torch.addmm(grad_e, tile, weight[v0:v1], out=grad_e)
             ev_g[i].record(s_cube)
 
     cur.wait_event(ev_g[-1])
-    grad_e = grad_e.to(hidden.dtype)
+    if grad_e is not None:
+        grad_e = grad_e.to(hidden.dtype)
     return grad_e, grad_c

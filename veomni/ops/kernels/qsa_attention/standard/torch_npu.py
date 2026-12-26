@@ -29,9 +29,7 @@ from . import eager
 logger = logging.get_logger(__name__)
 
 
-def _validate_qsa_inputs(
-    query: Tensor, key: Tensor, value: Tensor, selected_indices: Tensor, *, check_bounds: bool = True
-) -> None:
+def _validate_qsa_inputs(query: Tensor, key: Tensor, value: Tensor, selected_indices: Tensor) -> None:
     if query.ndim != 4 or key.ndim != 4 or value.ndim != 4:
         raise ValueError(
             f"query/key/value must be rank-4 tensors; got query={query.shape}, key={key.shape}, value={value.shape}"
@@ -57,7 +55,7 @@ def _validate_qsa_inputs(
         raise TypeError(f"selected_indices must use int32 or int64, got {selected_indices.dtype}")
     if key.shape[2] == 0:
         raise ValueError("key/value must contain at least one token")
-    if check_bounds and torch.any((selected_indices < -1) | (selected_indices >= key.shape[2])):
+    if torch.any((selected_indices < -1) | (selected_indices >= key.shape[2])):
         raise ValueError(
             f"selected_indices must contain -1 padding or valid global KV token indices in [0, {key.shape[2]})"
         )
@@ -277,59 +275,6 @@ def qsa_attn_npu_fused(
     return result.transpose(1, 2).contiguous()
 
 
-def _equal_length_attention(query, key, value, indices, length, scale, use_triton):
-    """Run independent equal-length packed samples as one BNSD batch.
-
-    The compressed indexer includes complete blocks and a tail within each
-    sample. Keep the -1 sentinel when converting its global IDs to local IDs.
-    """
-    batch = query.shape[2] // length
-
-    def split_heads(tensor):
-        return tensor.squeeze(0).unflatten(1, (batch, length)).transpose(0, 1).contiguous()
-
-    offsets = torch.arange(batch, device=indices.device, dtype=indices.dtype)[:, None, None] * length
-    ids = indices.reshape(batch, length, -1)
-    local = torch.where(ids == -1, -1, ids - offsets)
-    # A malformed selection must never silently cross a sample boundary.
-    if torch.any(((local < 0) & (ids != -1)) | (local >= length)):
-        raise ValueError("QSA selection crosses a packed sample boundary")
-    output = _PackedAttention.apply(split_heads(query), split_heads(key), split_heads(value), local, scale, use_triton)
-    return output.transpose(1, 2).reshape(1, batch * length, query.shape[1], query.shape[3])
-
-
-def _packed_forward(q, k, v, ids, scale, use_triton):
-    blocked = _chunk_mask(ids, 0, k.shape[2], use_triton)
-    output, maximum, denominator, *_ = _forward(q, k, v, blocked, scale)
-    output.masked_fill_(~(ids >= 0).any(-1)[:, None, :, None], 0)
-    return output, maximum, denominator
-
-
-class _PackedAttention(torch.autograd.Function):
-    """Run equal-length packed attention as independent BNSD samples on Ascend."""
-
-    @staticmethod
-    def forward(ctx, q, k, v, ids, scale, use_triton):
-        """Apply the per-sample selection and save the output and softmax statistics."""
-        output, maximum, denominator = _packed_forward(q, k, v, ids, scale, use_triton)
-        ctx.save_for_backward(q, k, v, ids, output, maximum, denominator)
-        ctx.scale = scale
-        ctx.use_triton = use_triton
-        return output
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_output):
-        """Rebuild the mask and return QKV gradients with fully masked rows zeroed."""
-        q, k, v, ids, output, maximum, denominator = ctx.saved_tensors
-        blocked = _chunk_mask(ids, 0, k.shape[2], ctx.use_triton)
-        valid = (ids >= 0).any(-1)[:, None, :, None]
-        grad = grad_output.masked_fill(~valid, 0).contiguous()
-        dq, dk, dv = _backward(q, k, v, grad, blocked, output, maximum, denominator, ctx.scale)
-        empty = ~valid.any(-2, keepdim=True)
-        return dq.masked_fill_(~valid, 0), dk.masked_fill_(empty, 0), dv.masked_fill_(empty, 0), None, None, None
-
-
 def wrapper(
     query: Tensor,
     key: Tensor,
@@ -340,7 +285,6 @@ def wrapper(
     dropout: float = 0.0,
     attention_mask: Tensor | None = None,
     use_triton_mask: bool | None = None,
-    packed_seq_lens: tuple[int, ...] | None = None,
 ) -> tuple[Tensor, None]:
     """Run bounded-mask Ascend fused attention over the compact QSA selection.
 
@@ -364,22 +308,6 @@ def wrapper(
             "dense eager QSA reference, which materializes the [B, H, S, S] score tensor."
         )
         return eager.wrapper(query, key, value, selected_indices, scaling=scaling, dropout=dropout)
-
-    if (
-        packed_seq_lens
-        and len(packed_seq_lens) > 1
-        and len(set(packed_seq_lens)) == 1
-        and query.shape[0] == 1
-        and query.shape[2] == key.shape[2] == sum(packed_seq_lens)
-        and query.shape[2] * packed_seq_lens[0] <= 128 * 1024**2
-        and packed_seq_lens[0] <= 4096
-        and query.device.type == "npu"
-        and query.dtype == key.dtype == value.dtype == torch.bfloat16
-    ):
-        _validate_qsa_inputs(query, key, value, selected_indices, check_bounds=False)
-        return _equal_length_attention(
-            query, key, value, selected_indices, packed_seq_lens[0], scaling, _resolve_triton_mask(use_triton_mask)
-        ), None
 
     return qsa_attn_npu_fused(
         query, key, value, selected_indices, sm_scale=scaling, use_triton_mask=use_triton_mask

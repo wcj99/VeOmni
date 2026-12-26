@@ -1300,7 +1300,6 @@ class Qwen4ExpTextAttention(nn.Module):
             scaling=self.scaling,
             dropout=0.0 if not self.training else self.attention_dropout,
             attention_mask=attention_mask,
-            packed_seq_lens=kwargs.get("packed_seq_lens") if not sp_enabled and cache is None else None,
         )
         # --- Patch.3 ---
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
@@ -1612,7 +1611,13 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
             first_weight = first_weight.to_local()
         dtype = output_dtype or first_weight.dtype
         if shard_ids.numel() == 0:
-            return first_weight.new_zeros((0, first_weight.shape[1]), dtype=dtype)
+            # An empty owner may still need to send gradients back for its own lookups.
+            # Keep AllToAll in the graph without allocating a full zero gradient for the table.
+            return first_weight.new_zeros(
+                (0, first_weight.shape[1]),
+                dtype=dtype,
+                requires_grad=torch.is_grad_enabled() and first_weight.requires_grad,
+            )
 
         # A shard ID is bounded by the checkpoint's partition count. Small IDs
         # sort exactly in FP32 on Ascend, avoiding the integer AiCPU kernel.

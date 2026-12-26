@@ -93,9 +93,8 @@ model:
         use_triton_mask: true
 ```
 
-All QSA attention implementations accept optional `packed_seq_lens` metadata.
-With sequence parallelism off and no cache, the Ascend backend can batch
-equal-length segments. Eager and TileLang use the compact selection directly.
+The compact selection encodes packed sample boundaries. The Ascend backend
+uses the same chunked attention path for equal and unequal segment lengths.
 
 An explicit YAML boolean takes precedence over `VEOMNI_QSA_TRITON_MASK`.
 Set it to `false` to force the native mask. With the scalar form or the

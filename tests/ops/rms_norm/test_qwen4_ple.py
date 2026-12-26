@@ -48,3 +48,53 @@ def test_ple_per_shard_lookup_with_empty_shard_and_duplicate_rows():
         torch.testing.assert_close(a, b)
     empty = Qwen4ExpTextNGramEmbedding._lookup_local_rows(mock, shards[:0], rows[:0])
     assert empty.shape == (0, 16)
+
+
+def _ple_empty_owner_worker(rank, endpoint):
+    """Both ranks request rows owned by rank zero, including a remote gradient."""
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from torch.distributed.tensor import Shard, distribute_tensor
+    from transformers import Qwen4ExpConfig
+
+    from veomni.distributed.parallel_state import _init_parallel_state
+    from veomni.models.transformers.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextNGramEmbedding
+
+    dist.init_process_group("gloo", store=endpoint.connect(), rank=rank, world_size=2, timeout=timedelta(seconds=45))
+    try:
+        state = _init_parallel_state(
+            dp_size=2, device_type="cpu", extra_parallel_names=("ple",), extra_parallel_sizes=(2,)
+        )
+        mesh = state.extra_parallel_fsdp_device_mesh["ple"]
+        config = Qwen4ExpConfig.from_pretrained("tests/toy_config/qwen4_exp_toy").text_config
+        config.seed = 42
+        layer = Qwen4ExpTextNGramEmbedding(config, config.ple_embed_dim, layer_idx=0)
+        for table in layer.ngram_embedding.values():
+            table.weight = torch.nn.Parameter(distribute_tensor(table.weight.detach(), mesh, [Shard(1), Shard(0)]))
+
+        # Rows 0 and 1 both live on rank 0. Rank 1 must still send back its gradient.
+        shards, rows = torch.tensor([0]), torch.tensor([rank])
+        result = layer._distributed_lookup(shards, rows)
+        assert result.requires_grad
+        result.sum().backward()
+        weight = layer.ngram_embedding["shard_0"].weight
+        if rank == 0:
+            expected = torch.zeros_like(weight.to_local())
+            expected[:2] = 0.5  # The 2D PLE path averages gradients over the two ranks.
+            torch.testing.assert_close(weight.grad.to_local(), expected)
+        else:
+            assert all(param.grad is None for param in layer.parameters())
+
+        layer.requires_grad_(False)
+        assert not layer._distributed_lookup(shards, rows).requires_grad
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
+def test_ple_zero_incoming_requests_backward():
+    from tests.tools.launch_utils import spawn_with_rendezvous
+
+    spawn_with_rendezvous(_ple_empty_owner_worker, nprocs=2)

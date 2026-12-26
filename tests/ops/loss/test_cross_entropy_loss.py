@@ -1041,26 +1041,43 @@ def test_hidden_state_implementations_require_weight(impl: str, device: str):
 
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="CCE requires native NPU")
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
-@pytest.mark.parametrize("all_ignored", [False, True])
-def test_npu_cce_sparse_labels_and_partial_vocab_tile(all_ignored):
-    """Exercise ignored labels, a target in the partial tile and a nonlocal denominator."""
+@pytest.mark.parametrize("case", ["train_both", "all_ignored", "frozen_head", "frozen_hidden"])
+def test_npu_cce_sparse_labels_and_partial_vocab_tile(case):
+    """Check partial vocabulary tiles, sparse labels and selective gradient allocation."""
     require_triton_ascend()
     torch.manual_seed(371)
-    hidden = torch.randn(73, 128, dtype=torch.bfloat16, device="npu", requires_grad=True)
+    hidden = torch.randn(73, 128, dtype=torch.bfloat16, device="npu", requires_grad=case != "frozen_hidden")
     # The fourth full tile reuses the first buffer before the final partial tile.
     tile = 8192
     vocab = 4 * tile + 256
-    weight = (torch.randn(vocab, 128, dtype=torch.bfloat16, device="npu") * 0.04).requires_grad_()
+    weight = (torch.randn(vocab, 128, dtype=torch.bfloat16, device="npu") * 0.04).requires_grad_(case != "frozen_head")
     labels = torch.randint(vocab, (73,), device="npu")
     labels[:10:2] = torch.tensor([tile - 1, tile, 2 * tile, 3 * tile, vocab - 1], device="npu")
     labels[1::2] = -100
-    if all_ignored:
+    if case == "all_ignored":
         labels.fill_(-100)
     impl = resolve_op("cross_entropy_loss", "standard", "cce").wrapper
     loss = impl(hidden, labels, weight, num_items_in_batch=43)
     ref = F.cross_entropy((hidden @ weight.t()).float(), labels, ignore_index=-100, reduction="sum") / 43
     torch.testing.assert_close(loss, ref, atol=0.002, rtol=0.002)
-    actual = torch.autograd.grad(loss, (hidden, weight))
-    expected = torch.autograd.grad(ref, (hidden, weight))
+
+    # A discarded gradient is invisible to autograd.grad, so also check backward allocations.
+    allocations = set()
+
+    class TrackGradBuffers(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            output = func(*args, **(kwargs or {}))
+            if func in (torch.ops.aten.empty.memory_format, torch.ops.aten.zeros.default):
+                allocations.add(output.shape)
+            return output
+
+    inputs = tuple(t for t in (hidden, weight) if t.requires_grad)
+    with TrackGradBuffers():
+        actual = torch.autograd.grad(loss, inputs)
+    if not weight.requires_grad:
+        assert weight.shape not in allocations
+    if not hidden.requires_grad:
+        assert hidden[::2].shape not in allocations  # Only even rows are supervised.
+    expected = torch.autograd.grad(ref, inputs)
     for grad, reference in zip(actual, expected, strict=True):
         torch.testing.assert_close(grad.float(), reference.float(), atol=0.0015, rtol=0.03)

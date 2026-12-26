@@ -70,7 +70,7 @@ def backward(grad_output: Tensor, saved: SavedState) -> tuple[Tensor | None, Non
     dx = rows.new_zeros(shape) if dx_needed else None
     if not target.numel():
         return dx, None, torch.zeros_like(weight) if dw_needed else None
-    dh, dw = _cce_npu.backward(rows, weight, target, lse, 8192, ignore_index)
+    dh, dw = _cce_npu.backward(rows, weight, target, lse, 8192, ignore_index, dx_needed=dx_needed, dw_needed=dw_needed)
     factor = grad_output / denom
     if dx is not None:
         dx.view(-1, shape[-1]).index_copy_(0, valid, dh * factor)
